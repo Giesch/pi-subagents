@@ -485,6 +485,7 @@ interface ExecutorDeps {
 	activateSupervisorTransport?: () => void;
 	findPendingAsks?: Parameters<typeof steerAsyncRun>[0]["findPendingAsks"];
 	refreshResultDelivery?: () => void;
+	dismissAsyncJob?: (runIds: string[], ctx: ExtensionContext) => void;
 	trackRetainedNestedRoute?: (rootRunId: string) => void;
 	kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean;
 	/** Set when this executor runs inside a child session; carries the runtime settings the host passes instead of environment variables. */
@@ -7859,7 +7860,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (resolved?.kind !== "async") {
 					return { content: [{ type: "text", text: `Run '${targetRunId}' is not a recovered workflow.` }], isError: true, details: { mode: "management", results: [] } };
 				}
-				return dismissRecoveredWorkflow(deps.state, resolved.location);
+				return dismissRecoveredWorkflow(deps.state, resolved.location, ctx.hasUI && deps.dismissAsyncJob ? (runIds) => deps.dismissAsyncJob!(runIds, ctx) : undefined);
 			}
 			if (action === "stop") {
 				const targetRunId = paramsWithResolvedCwd.runId ?? paramsWithResolvedCwd.id;
