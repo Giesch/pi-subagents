@@ -148,6 +148,11 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		wakeupRegisteredUi = ctx.ui;
 	};
 	const rerenderWidget = (ctx: ExtensionContext, jobs = Array.from(state.asyncJobs.values())) => {
+		// Cancel any debounced `rerenderLastWidget` timer superseded by a direct paint for the same UI.
+		if (widgetRerenderTimer && ctx === state.lastUiContext) {
+			clearTimeout(widgetRerenderTimer);
+			widgetRerenderTimer = undefined;
+		}
 		options.onJobsChanged?.();
 		pi.events.emit(SUBAGENT_JOBS_CHANGED_EVENT, { version: 1 });
 		if (state.widgetsSuspended) return;
@@ -266,9 +271,15 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	};
 	const refreshWidget = (ctx: ExtensionContext) => rerenderWidget(ctx);
 	// Use `forgetJob` so dismissed runs also leave `runningJobIds` and close their watchers.
+	// Skip widget repaints when `ctx.hasUI` is false while still publishing job-change notifications.
 	const dismissJob = (runIds: string[], ctx: ExtensionContext) => {
 		for (const runId of new Set(runIds)) forgetJob(runId);
-		rerenderWidget(ctx);
+		if (ctx.hasUI) {
+			rerenderWidget(ctx);
+			return;
+		}
+		options.onJobsChanged?.();
+		pi.events.emit(SUBAGENT_JOBS_CHANGED_EVENT, { version: 1 });
 	};
 	const restoredControlEventCursor = (asyncDir: string) => {
 		try {

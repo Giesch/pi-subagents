@@ -1334,6 +1334,32 @@ describe("async interrupt action", () => {
 		}
 	});
 
+	it("routes a headless dismissal through the tracker too, so its watchers and running id release", async () => {
+		const state = createState();
+		state.currentSessionId = "session";
+		const runId = `dismiss-headless-${Date.now().toString(36)}`;
+		const asyncDir = createRunningAsync(state, runId, { track: true, sessionId: "session", mode: "workflow" });
+		const dismissed: Array<{ runIds: string[]; ctx: unknown }> = [];
+		try {
+			const executor = executorWithKill(state, () => {
+				throw new Error("dismiss must not inspect or signal the workflow pid");
+			}, { dismissAsyncJob: (runIds, dismissCtx) => {
+				dismissed.push({ runIds, ctx: dismissCtx });
+				for (const id of runIds) state.asyncJobs.delete(id);
+			} });
+			const headlessCtx = { ...ctx(), hasUI: false };
+			const result = await executor.execute("dismiss", { action: "dismiss", id: runId }, new AbortController().signal, undefined, headlessCtx);
+
+			assert.equal(result.isError, undefined);
+			assert.equal(dismissed.length, 1, "headless dismiss still removes the run through the tracker");
+			assert.ok(dismissed[0]!.runIds.includes(runId), "the tracker is told which run id to forget");
+			assert.equal(dismissed[0]!.ctx, headlessCtx, "the tracker receives the headless context and skips the repaint");
+			assert.equal(state.asyncJobs.has(runId), false, "dismiss removes the job from the live set");
+		} finally {
+			cleanup(runId, asyncDir);
+		}
+	});
+
 	it("does not touch the tracker when a dismiss is rejected", async () => {
 		const state = createState();
 		state.currentSessionId = "session";

@@ -1323,6 +1323,24 @@ describe("subagent async widget rendering", () => {
 		resetWidgetLayout();
 	});
 
+	it("refits a mounted non-live widget after a height-only terminal resize", () => {
+		resetWidgetLayout();
+		const queued = Array.from({ length: 4 }, (_, index) => ({
+			asyncId: `queued-${index}`, asyncDir: `/tmp/queued-${index}`, status: "queued" as const, mode: "single" as const, agents: [`worker-${index}`],
+		}));
+		const ui = createUiContext();
+		const component = withStdoutSize(40, 120, () => {
+			renderWidget(ui.ctx as never, queued);
+			return (ui.widgets.at(-1) as (tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })({ requestRender() {} }, theme);
+		});
+		const tall = withStdoutSize(40, 120, () => component.render(120));
+		assert.ok(tall.length > 1, `40 rows should show the multi-line card: ${tall.join("\n")}`);
+		// Keep the mounted component, width (120), and idle `secondBucket` (-1) fixed so only `templateRows` changes.
+		const short = withStdoutSize(20, 120, () => component.render(120));
+		assert.equal(short.length, 1, `20 rows should collapse to the single-line tier: ${short.join("\n")}`);
+		resetWidgetLayout();
+	});
+
 	it("keeps the progressive height when content shrinks but every root job remains", () => {
 		resetWidgetLayout();
 		withStdoutSize(36, 120, () => {

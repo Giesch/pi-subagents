@@ -7650,7 +7650,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (resolved?.kind !== "async") {
 					return { content: [{ type: "text", text: `Run '${targetRunId}' is not a recovered workflow.` }], isError: true, details: { mode: "management", results: [] } };
 				}
-				return dismissRecoveredWorkflow(deps.state, resolved.location, ctx.hasUI && deps.dismissAsyncJob ? (runIds) => deps.dismissAsyncJob!(runIds, ctx) : undefined);
+				return dismissRecoveredWorkflow(deps.state, resolved.location, deps.dismissAsyncJob ? (runIds) => deps.dismissAsyncJob!(runIds, ctx) : undefined);
 			}
 			if (action === "stop") {
 				const targetRunId = paramsWithResolvedCwd.runId ?? paramsWithResolvedCwd.id;
