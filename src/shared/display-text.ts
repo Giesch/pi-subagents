@@ -4,6 +4,8 @@ function codePointWidth(codePoint: number): 1 | 2 {
 
 function isWhitespaceOrControl(codePoint: number): boolean {
 	if (codePoint <= 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
+	// Strip U+FFFC, reserved as the widget's running-glyph template sentinel.
+	if (codePoint === 0xfffc) return true;
 	if (codePoint >= 0xd800 && codePoint <= 0xdfff) return true;
 	return String.fromCodePoint(codePoint).trim().length === 0;
 }

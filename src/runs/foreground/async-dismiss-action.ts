@@ -12,6 +12,7 @@ import { ownsRun } from "../shared/run-ownership.ts";
 export function dismissRecoveredWorkflow(
 	state: SubagentState,
 	location: { asyncDir: string | null; resolvedId?: string },
+	onDismissed?: (runIds: string[]) => void,
 ): AgentToolResult<Details> {
 	const asyncDir = location.asyncDir;
 	const runId = location.resolvedId ?? (asyncDir ? path.basename(asyncDir) : "requested");
@@ -76,10 +77,15 @@ export function dismissRecoveredWorkflow(
 		};
 	}
 	updateActiveRunIndex(asyncDir, "complete");
-	state.asyncJobs.delete(status.runId);
-	state.asyncJobs.delete(runId);
 	state.fleetJobs?.delete(status.runId);
 	state.fleetJobs?.delete(runId);
+	if (onDismissed) {
+		// `onDismissed` removes the run through the tracker (`forgetJob`) and refreshes the widget.
+		onDismissed([status.runId, runId]);
+	} else {
+		state.asyncJobs.delete(status.runId);
+		state.asyncJobs.delete(runId);
+	}
 	return {
 		content: [{ type: "text", text: `Dismissed recovered workflow ${status.runId} from the display. No running work was terminated.` }],
 		details: { mode: "management", results: [] },

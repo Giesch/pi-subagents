@@ -201,6 +201,21 @@ describe("nested widget rendering", () => {
 		assert.notEqual(widgetRenderKey(first), widgetRenderKey(progress));
 	});
 
+	it("animates nested running rows with the frame and renders a static bullet without one", () => {
+		const child = nested("nested-reviewer", "root-run", "running", { currentTool: "read", currentToolStartedAt: 0 });
+		const nestedGlyph = (lines: string[]): string => lines.find((line) => line.includes("nested-reviewer"))?.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●]/u)?.[0] ?? "";
+		const staticCollapsed = buildWidgetLines([job(child)], theme as any, 120, false);
+		const staticExpanded = buildWidgetLines([job(child)], theme as any, 120, true);
+		assert.equal(nestedGlyph(staticCollapsed), "●");
+		assert.equal(nestedGlyph(staticExpanded), "●");
+		const frame0 = buildWidgetLines([job(child)], theme as any, 120, true, 0);
+		const frame1 = buildWidgetLines([job(child)], theme as any, 120, true, 1);
+		const glyph0 = nestedGlyph(frame0);
+		const glyph1 = nestedGlyph(frame1);
+		assert.match(glyph0, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
+		assert.notEqual(glyph1, glyph0);
+	});
+
 	it("colors running nested rows by the thinking level of the child each stands for", () => {
 		const toneTheme = {
 			fg: (name: string, text: string) => `⟦${name}⟧${text}⟦/⟧`,

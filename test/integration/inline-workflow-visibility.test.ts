@@ -102,13 +102,15 @@ it("revokes coverage when navigation scrolls a workflow out of the roster, or it
 	}
 });
 
-it("new step identities and materialized children revoke stale coverage within the same frame", () => {
+it("new step identities and materialized children revoke stale coverage on the next update", () => {
 	const h = harness();
 	try {
 		h.activate(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /unique-worker/);
+		// renderWidget() advances the widget revision after an in-place job mutation.
 		h.job.steps!.push({ workflowKey: "lane-b", agent: "new-worker", status: "running" });
-		assert.match(h.asyncText(), /new-worker/, "in-place arrival cannot use cached covered lines");
+		renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
+		assert.match(h.asyncText(), /new-worker/, "a step arriving via update() revokes stale coverage");
 		h.fleet.refresh(); h.roster();
 		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
 		const child: AsyncJobState = { asyncId: "child", asyncDir: "/tmp/child", mode: "single", status: "running", parentWorkflowRunId: h.job.asyncId, agents: ["attached-worker"] };
@@ -133,6 +135,7 @@ it("covers flat materialized leaf cards only after every row renders and checks 
 		const [alpha, beta] = materialize(h);
 		beta.mode = "parallel"; beta.agents = ["beta-worker", "second-beta-worker"];
 		beta.steps = beta.agents.map((agent) => ({ agent, status: "running" }));
+		renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
 		h.setExpanded(true);
 		assert.match(h.asyncText(), /alpha-worker/);
 		h.activate();
@@ -141,6 +144,7 @@ it("covers flat materialized leaf cards only after every row renders and checks 
 		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
 		assert.doesNotMatch(h.asyncText(), /alpha-worker|beta-worker/);
 		alpha.agents = ["changed-worker"];
+		renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
 		assert.match(h.asyncText(), /changed-worker/);
 		h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /changed-worker/);
@@ -157,13 +161,14 @@ it("covers flat materialized leaf cards only after every row renders and checks 
 	} finally { h.close(); }
 });
 
-it("restores materialized detail when child context changes without a refresh", () => {
+it("restores materialized detail when a child context change updates the widget before the roster refresh", () => {
 	const h = harness();
 	try {
 		const [alpha] = materialize(h);
 		h.activate(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 		alpha.context = "fork";
+		renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
 		assert.match(h.asyncText(), /alpha-worker/);
 		h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
@@ -186,11 +191,13 @@ it("restores chain detail when scheduling changes Fleet row membership", () => {
 		assert.doesNotMatch(h.asyncText(), /first-worker|second-worker/);
 
 		alpha.currentStep = 1;
+		renderWidget(h.ctx, [h.job, alpha]);
 		assert.match(h.asyncText(), /second-worker/, "advancing the chain revokes coverage for the old row");
 		setInlineWorkflowCoverage(h.ctx.ui, new Map([[h.job.asyncId, inlineWorkflowRenderKey(h.job, [alpha])]]));
 		assert.doesNotMatch(h.asyncText(), /first-worker|second-worker/);
 
 		alpha.activeParallelGroup = true;
+		renderWidget(h.ctx, [h.job, alpha]);
 		assert.match(h.asyncText(), /first-worker/, "opening a parallel group revokes single-row chain coverage");
 	} finally { h.close(); }
 });

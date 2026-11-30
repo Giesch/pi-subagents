@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { renderWidget, widgetRenderKey } from "../../tui/render.ts";
+import { getAsyncWidgetRenderObservation, hasAsyncWidgetAnimationBridge, registerAsyncWidgetAnimationWakeup, renderWidget, requestAsyncWidgetAnimationRender, widgetRenderKey } from "../../tui/render.ts";
 import { formatControlNoticeMessage } from "../shared/subagent-control.ts";
 import {
 	type AsyncJobState,
@@ -63,6 +63,8 @@ const MAX_CONTROL_EVENT_LINE_BYTES = 1024 * 1024;
 const CONTROL_EVENT_SCAN_WINDOW_BYTES = 2 * 1024 * 1024;
 const MAX_RECENT_FLEET_JOBS = 20;
 const DEFAULT_LIVENESS_INTERVAL_MS = 5000;
+/** Extra delay after an external render's 80 ms window so the next tick does not race the window boundary. */
+const ANIMATION_COALESCE_GRACE_MS = 12;
 const EVENT_REFRESH_DEBOUNCE_MS = 25;
 const WATCH_ATTACHMENT_RETRY_MS = 100;
 /** A native supervisor request is already its own parent turn; its attention notice only escalates an unanswered one. */
@@ -86,6 +88,10 @@ function rememberFleetJob(state: SubagentState, job: AsyncJobState): void {
 export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: SubagentState, asyncDirRoot: string, options: AsyncJobTrackerOptions = {}): {
 	ensurePoller: () => void;
 	refreshWidget: (ctx: ExtensionContext) => void;
+	/** Forget dismissed runs and refresh the widget. */
+	dismissJob: (runIds: string[], ctx: ExtensionContext) => void;
+	/** Stop widget animation while widgets are suspended. */
+	suspendWidgets: () => void;
 	handleStarted: (data: unknown) => void;
 	handleComplete: (data: unknown) => void;
 	resetJobs: (ctx?: ExtensionContext) => void;
@@ -100,6 +106,8 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	const jobWatchers = new Map<string, { watchers: Map<string, fs.FSWatcher>; retryTimer?: ReturnType<typeof setTimeout> }>();
 	const refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	let widgetRerenderTimer: ReturnType<typeof setTimeout> | undefined;
+	// Last painted widgetRenderKey per job so `refreshJob` detects in-place mutations made before an fs.watch read.
+	const lastRenderedWidgetKeys = new Map<string, string>();
 	const runningJobIds = new Set<string>();
 	const externalJobBridgeRuns = new Set<string>();
 	// Early native failure is visible before its publisher finishes. Retain only
@@ -114,7 +122,12 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	const supervisorNoticeTimers = new Map<string, { asyncId: string; timer: ReturnType<typeof setTimeout> }>();
 	let rootWatcher: fs.FSWatcher | undefined;
 	let nextLivenessAt = Date.now() + livenessIntervalMs;
-	let nextWidgetAnimationAt = Date.now() + WIDGET_ANIMATION_INTERVAL_MS;
+	let animationTimer: ReturnType<typeof setTimeout> | undefined;
+	// Re-arms `animationTimer` when a mounted widget exposes a previously hidden spinner.
+	let wakeupRegisteredUi: ExtensionContext["ui"] | undefined;
+	let wakeupCleanup: (() => void) | undefined;
+	// Target timestamp for the next idle animation tick; cleared on stop or external render to avoid catch-up bursts.
+	let previousTickTarget: number | undefined;
 	const watch = options.watch ?? fs.watch;
 	const useNativeWatcher = () => shouldUseNativeFsWatch("async-job-tracker", options.platform);
 	const withLastUiContext = <T>(run: (ctx: ExtensionContext) => T): T | undefined => {
@@ -123,12 +136,30 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			if (state.lastUiContext === cached) state.lastUiContext = null;
 		}, run);
 	};
+	const clearAnimationWakeup = () => {
+		wakeupCleanup?.();
+		wakeupCleanup = undefined;
+		wakeupRegisteredUi = undefined;
+	};
+	const ensureAnimationWakeup = (ctx: ExtensionContext) => {
+		if (wakeupRegisteredUi === ctx.ui) return;
+		clearAnimationWakeup();
+		wakeupCleanup = registerAsyncWidgetAnimationWakeup(ctx.ui, () => ensureAnimationTimer());
+		wakeupRegisteredUi = ctx.ui;
+	};
 	const rerenderWidget = (ctx: ExtensionContext, jobs = Array.from(state.asyncJobs.values())) => {
 		options.onJobsChanged?.();
 		pi.events.emit(SUBAGENT_JOBS_CHANGED_EVENT, { version: 1 });
 		if (state.widgetsSuspended) return;
-		renderWidget(ctx, options.widgetEnabled === false ? [] : jobs, options.widgetCollapsed, options.widgetLayout);
+		const rendered = options.widgetEnabled === false ? [] : jobs;
+		renderWidget(ctx, rendered, options.widgetCollapsed, options.widgetLayout);
+		const widgetExpanded = ctx.ui.getToolsExpanded?.() ?? false;
+		lastRenderedWidgetKeys.clear();
+		for (const job of rendered) lastRenderedWidgetKeys.set(job.asyncId, widgetRenderKey(job, widgetExpanded));
+		if (canAnimateUi(ctx)) ensureAnimationWakeup(ctx);
 		(ctx.ui as { requestRender?: () => void }).requestRender?.();
+		if (hasAnimatableWork() && canAnimateUi(ctx)) scheduleAnimationTick(ctx);
+		else stopAnimationTimer();
 	};
 	const rerenderLastWidget = (jobs = Array.from(state.asyncJobs.values())) => {
 		withLastUiContext((ctx) => rerenderWidget(ctx, jobs));
@@ -141,16 +172,104 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		}, EVENT_REFRESH_DEBOUNCE_MS);
 		widgetRerenderTimer.unref?.();
 	};
-	const requestLastWidgetRender = () => {
-		if (options.widgetEnabled === false) return;
+	// Require an in-place repaint path (mounted widget bridge or test requestRender); never emit RPC widget snapshots.
+	const canAnimateUi = (ctx: ExtensionContext): boolean => {
+		if (!ctx.hasUI) return false;
+		if ((ctx as { mode?: string }).mode === "rpc") return false;
+		if (options.widgetEnabled === false) return false;
+		if (state.widgetsSuspended) return false;
+		if (typeof (ctx.ui as { requestRender?: () => void }).requestRender === "function") return true;
+		return hasAsyncWidgetAnimationBridge(ctx.ui);
+	};
+	// Prefer the widget bridge so container.render does not mistake self-triggered repaints for external renders.
+	const requestAnimationRepaint = (ctx: ExtensionContext) => {
+		if (hasAsyncWidgetAnimationBridge(ctx.ui)) {
+			requestAsyncWidgetAnimationRender(ctx.ui);
+			return;
+		}
+		(ctx.ui as { requestRender?: () => void }).requestRender?.call(ctx.ui);
+	};
+	// Keep in sync with `hasLiveWidgetClock` in render.ts: steps and nested runs can animate under a non-running parent.
+	const hasAnimatableWork = (): boolean => {
+		if (runningJobIds.size > 0) return true;
+		for (const job of state.asyncJobs.values()) {
+			if (job.status === "running") return true;
+			if (job.steps?.some((step) => step.status === "running")) return true;
+			if (hasLiveNestedDescendants(job.nestedChildren)) return true;
+			if (job.steps?.some((step) => hasLiveNestedDescendants(step.children))) return true;
+		}
+		return false;
+	};
+	const stopAnimationTimer = () => {
+		if (animationTimer) clearTimeout(animationTimer);
+		animationTimer = undefined;
+		previousTickTarget = undefined;
+	};
+	// Require `externalAge >= 0` so backward clock steps do not suppress animation.
+	const externalRenderCoversFrame = (observation: ReturnType<typeof getAsyncWidgetRenderObservation>, now: number): boolean => {
+		if (observation?.lastExternalRenderAt === undefined) return false;
+		const externalAge = now - observation.lastExternalRenderAt;
+		return externalAge >= 0 && externalAge < WIDGET_ANIMATION_INTERVAL_MS;
+	};
+	const scheduleAnimationTick = (ctx: ExtensionContext) => {
+		if (animationTimer) return;
+		if (!hasAnimatableWork() || !canAnimateUi(ctx)) {
+			stopAnimationTimer();
+			return;
+		}
+		const observation = getAsyncWidgetRenderObservation(ctx.ui);
+		// Pause once a paint confirms no visible spinner; `"unknown"` stays armed until the next paint.
+		if (observation?.hasAnimatedGlyph === false) {
+			stopAnimationTimer();
+			return;
+		}
+		const now = Date.now();
+		let delay: number;
+		if (externalRenderCoversFrame(observation, now)) {
+			// Coalesce with a recent external render instead of firing a separate tick.
+			previousTickTarget = undefined;
+			delay = Math.max(16, (observation!.lastExternalRenderAt! + WIDGET_ANIMATION_INTERVAL_MS + ANIMATION_COALESCE_GRACE_MS) - now);
+		} else {
+			let target = previousTickTarget === undefined ? now + WIDGET_ANIMATION_INTERVAL_MS : previousTickTarget + WIDGET_ANIMATION_INTERVAL_MS;
+			// Reset out-of-range targets so stalls do not trigger 16 ms catch-up bursts and backward
+			// clock steps do not sleep for the rollback offset.
+			if (target <= now || target > now + WIDGET_ANIMATION_INTERVAL_MS) target = now + WIDGET_ANIMATION_INTERVAL_MS;
+			previousTickTarget = target;
+			delay = Math.max(16, target - now);
+		}
+		animationTimer = setTimeout(onAnimationTick, delay);
+		animationTimer.unref?.();
+	};
+	function onAnimationTick() {
+		animationTimer = undefined;
 		withLastUiContext((ctx) => {
-			if (state.widgetsSuspended) return;
-			const requestRender = (ctx.ui as { requestRender?: () => void }).requestRender;
-			if (requestRender) requestRender.call(ctx.ui);
-			else renderWidget(ctx, Array.from(state.asyncJobs.values()), options.widgetCollapsed, options.widgetLayout);
+			if (!hasAnimatableWork() || !canAnimateUi(ctx)) {
+				stopAnimationTimer();
+				return;
+			}
+			const now = Date.now();
+			const observation = getAsyncWidgetRenderObservation(ctx.ui);
+			if (observation?.hasAnimatedGlyph === false) {
+				stopAnimationTimer();
+				return;
+			}
+			if (!externalRenderCoversFrame(observation, now)) {
+				requestAnimationRepaint(ctx);
+			}
+			scheduleAnimationTick(ctx);
 		});
+	}
+	const ensureAnimationTimer = () => {
+		if (animationTimer) return;
+		if (!hasAnimatableWork()) return;
+		withLastUiContext((ctx) => scheduleAnimationTick(ctx));
 	};
 	const refreshWidget = (ctx: ExtensionContext) => rerenderWidget(ctx);
+	// Use `forgetJob` so dismissed runs also leave `runningJobIds` and close their watchers.
+	const dismissJob = (runIds: string[], ctx: ExtensionContext) => {
+		for (const runId of new Set(runIds)) forgetJob(runId);
+		rerenderWidget(ctx);
+	};
 	const restoredControlEventCursor = (asyncDir: string) => {
 		try {
 			return fs.statSync(path.join(asyncDir, "events.jsonl")).size;
@@ -452,6 +571,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		closeJobWatcher(asyncId);
 		state.asyncJobs.delete(asyncId);
 		state.fleetJobs?.delete(asyncId);
+		lastRenderedWidgetKeys.delete(asyncId);
 		options.onJobCleanup?.(asyncId);
 	};
 
@@ -488,7 +608,8 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			unverifiedRuns.delete(job.asyncId);
 		}
 		const widgetExpanded = withLastUiContext((ctx) => ctx.ui.getToolsExpanded?.() ?? false) ?? false;
-		const widgetStateBefore = widgetRenderKey(job, widgetExpanded);
+		// Diff against the last painted key so prior in-place `job` mutations still schedule a rerender.
+		const widgetStateBefore = lastRenderedWidgetKeys.get(job.asyncId) ?? widgetRenderKey(job, widgetExpanded);
 		let nestedRefreshFailed = false;
 		const refreshNestedProjection = () => {
 			try {
@@ -764,39 +885,42 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 
 	const ensurePoller = () => {
 		watchAsyncRoot();
+		ensureAnimationTimer();
 		if (state.poller) return;
 		nextLivenessAt = Date.now() + livenessIntervalMs;
+		// Liveness and ownership polling only; widget animation uses `animationTimer`.
+		// Guard with `nextLivenessAt` so early timer wakeups or mock-timer ticks do not over-poll.
 		state.poller = setInterval(() => {
 			if (state.asyncJobs.size === 0) {
 				rerenderLastWidget([]);
 				if (state.poller) clearInterval(state.poller);
 				state.poller = null;
+				stopAnimationTimer();
 				rootWatcher?.close();
 				rootWatcher = undefined;
 				return;
 			}
 			const now = Date.now();
-			if (now >= nextLivenessAt) {
-				nextLivenessAt = now + livenessIntervalMs;
-				let widgetChanged = false;
-				// A session reopened in this process takes its runs back from the session that replaced it.
-				const owners = state.currentSessionId ? ownerSessionIds(state.currentSessionId) : undefined;
-				for (const job of state.asyncJobs.values()) {
-					if (owners && job.sessionId !== undefined && !owners.has(job.sessionId)) {
-						forgetJob(job.asyncId);
-						widgetChanged = true;
-						continue;
-					}
-					watchJob(job);
-					if (refreshJob(job)) widgetChanged = true;
+			if (now < nextLivenessAt) {
+				ensureAnimationTimer();
+				return;
+			}
+			nextLivenessAt = now + livenessIntervalMs;
+			let widgetChanged = false;
+			// A session reopened in this process takes its runs back from the session that replaced it.
+			const owners = state.currentSessionId ? ownerSessionIds(state.currentSessionId) : undefined;
+			for (const job of state.asyncJobs.values()) {
+				if (owners && job.sessionId !== undefined && !owners.has(job.sessionId)) {
+					forgetJob(job.asyncId);
+					widgetChanged = true;
+					continue;
 				}
-				if (widgetChanged) rerenderLastWidget();
+				watchJob(job);
+				if (refreshJob(job)) widgetChanged = true;
 			}
-			if (runningJobIds.size > 0 && now >= nextWidgetAnimationAt) {
-				nextWidgetAnimationAt = now + WIDGET_ANIMATION_INTERVAL_MS;
-				requestLastWidgetRender();
-			}
-		}, Math.min(WIDGET_ANIMATION_INTERVAL_MS, livenessIntervalMs));
+			if (widgetChanged) rerenderLastWidget();
+			else ensureAnimationTimer();
+		}, livenessIntervalMs);
 		state.poller.unref?.();
 	};
 
@@ -886,9 +1010,14 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		if (!nestedRefreshFailed && !hasLiveNestedDescendants(job?.nestedChildren)) scheduleCleanup(asyncId);
 	};
 
+	// `refreshWidget` re-arms animation when widgets resume.
+	const suspendWidgets = () => stopAnimationTimer();
+
 	const dispose = () => {
 		if (state.poller) clearInterval(state.poller);
 		state.poller = null;
+		stopAnimationTimer();
+		clearAnimationWakeup();
 		rootWatcher?.close();
 		rootWatcher = undefined;
 		for (const asyncId of jobWatchers.keys()) closeJobWatcher(asyncId);
@@ -897,6 +1026,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		if (widgetRerenderTimer) clearTimeout(widgetRerenderTimer);
 		widgetRerenderTimer = undefined;
 		runningJobIds.clear();
+		lastRenderedWidgetKeys.clear();
 		externalJobBridgeRuns.clear();
 		terminalPublications.clear();
 		unreadableStatusRuns.clear();
@@ -964,5 +1094,5 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		rerenderLastWidget();
 	};
 
-	return { ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose };
+	return { ensurePoller, refreshWidget, dismissJob, suspendWidgets, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose };
 }
