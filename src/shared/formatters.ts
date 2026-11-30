@@ -30,7 +30,8 @@ export function formatModelThinking(model?: string, thinking?: string): string {
 	const displayModel = parsed?.baseModel ?? model;
 	const explicitThinking = THINKING_LEVELS.find((level) => level === thinking?.trim());
 	const displayThinking = parsed?.thinkingSuffix ? parsed.thinkingSuffix.slice(1) : explicitThinking;
-	return [displayModel, displayThinking ? `thinking ${displayThinking}` : undefined].filter(Boolean).join(" · ");
+	// Strip U+FFFC, reserved as the widget's running-glyph template sentinel.
+	return [displayModel, displayThinking ? `thinking ${displayThinking}` : undefined].filter(Boolean).join(" · ").replace(/\uFFFC/g, " ");
 }
 
 export function formatUsage(u: Usage, model?: string): string {
@@ -115,9 +116,11 @@ export function formatToolCall(name: string, args: Record<string, unknown>, expa
  * Shorten a path by replacing home directory with ~
  */
 export function shortenPath(p: string): string {
+	// Strip U+FFFC, reserved as the widget's running-glyph template sentinel.
+	const cleaned = p.replace(/\uFFFC/g, " ");
 	const home = process.env.HOME;
-	if (home && p.startsWith(home)) {
-		return `~${p.slice(home.length)}`;
+	if (home && cleaned.startsWith(home)) {
+		return `~${cleaned.slice(home.length)}`;
 	}
-	return p;
+	return cleaned;
 }

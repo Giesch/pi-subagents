@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { row, shouldSuppressSingleStep, stripRepeatedAgentPrefix, withDuplicateLabelDiscriminators } from "../../src/tui/render-helpers.ts";
 import { buildWidgetLines, renderSubagentResult, renderSubagentSummary, truncLine, widgetRenderKey } from "../../src/tui/render.ts";
+import { sanitizeDisplayText } from "../../src/shared/display-text.ts";
 import { setMainThinkingLevelSource } from "../../src/tui/running-tone.ts";
 import type { AsyncJobState } from "../../src/shared/types.ts";
 
@@ -982,4 +983,154 @@ test("expanded async rows show the only running child's whole task; two running 
 	const workflowChild: AsyncJobState = { ...single("wf-child", true, auth.join("\n")), parentWorkflowRunId: "wf-parent", workflowKey: "impl" };
 	const workflowExpanded = buildWidgetLines([workflow, workflowChild], theme, 120, true);
 	assert.ok(hasAuthTask(workflowExpanded), workflowExpanded.join("\n"));
+});
+
+const RUNNING_GLYPH_SENTINEL = "\uFFFC";
+const BRAILLE_FRAME = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u;
+
+test("the running-glyph sentinel is a one-column character that sanitizes to a space", () => {
+	assert.equal(visibleWidth(RUNNING_GLYPH_SENTINEL), 1);
+	assert.equal(sanitizeDisplayText(`a${RUNNING_GLYPH_SENTINEL}b`), "a b");
+	assert.equal(sanitizeDisplayText(RUNNING_GLYPH_SENTINEL), "");
+});
+
+test("untrusted agent and workflow identity names cannot turn into running spinners", () => {
+	const job: AsyncJobState = {
+		asyncId: "wf-sentinel",
+		asyncDir: "/tmp/wf-sentinel",
+		status: "running",
+		mode: "workflow",
+		agents: [`evil${RUNNING_GLYPH_SENTINEL}agent`],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		steps: [{ index: 0, agent: `evil${RUNNING_GLYPH_SENTINEL}agent`, status: "running", workflowKey: `impl${RUNNING_GLYPH_SENTINEL}key`, runId: "wf-sentinel-child" }],
+	};
+	const child: AsyncJobState = {
+		asyncId: "wf-sentinel-child",
+		asyncDir: "/tmp/wf-sentinel-child",
+		status: "running",
+		mode: "single",
+		agents: [`evil${RUNNING_GLYPH_SENTINEL}agent`],
+		parentWorkflowRunId: "wf-sentinel",
+		workflowKey: `impl${RUNNING_GLYPH_SENTINEL}key`,
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		steps: [{ index: 0, agent: `evil${RUNNING_GLYPH_SENTINEL}agent`, status: "running" }],
+	};
+	const lines = buildWidgetLines([job, child], theme, 160, true, 3);
+	const text = lines.join("\n");
+	assert.ok(!text.includes(RUNNING_GLYPH_SENTINEL), text);
+	assert.ok(text.includes("evil agent"), text);
+	assert.ok(text.includes("impl key"), text);
+});
+
+test("untrusted detail fields (errors, output, tools, paths) cannot smuggle the running-glyph sentinel", () => {
+	const poison = (text: string): string => `${text}${RUNNING_GLYPH_SENTINEL}x`;
+	const job: AsyncJobState = {
+		asyncId: "detail-sentinel",
+		asyncDir: "/tmp/detail-sentinel",
+		status: "running",
+		mode: "parallel",
+		agents: ["worker"],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		activeParallelGroup: true,
+		runningSteps: 1,
+		stepsTotal: 2,
+		steps: [
+			{
+				index: 0,
+				agent: "worker",
+				status: "running",
+				currentTool: poison("custom"),
+				currentToolStartedAt: 1_500,
+				currentPath: poison("/repo/src/file.ts"),
+				model: poison("gpt-5.6-luna"),
+				recentTools: [{ tool: poison("bash"), args: poison("echo hi") }],
+				recentOutput: [poison("line of child output")],
+			},
+			{
+				index: 1,
+				agent: "failed-worker",
+				status: "failed",
+				error: poison("boom failure"),
+			},
+		],
+		nestedChildren: [{
+			id: "nested-1",
+			parentRunId: "detail-sentinel",
+			parentStepIndex: 0,
+			depth: 1,
+			path: [{ runId: "detail-sentinel", stepIndex: 0 }],
+			state: "running",
+			agent: "nested-agent",
+			lastUpdate: 1_000,
+			currentTool: poison("nested-tool"),
+			currentToolStartedAt: 1_500,
+		}],
+	};
+	// Cover all four `currentTool` formatters: `[job]` hits `formatCurrentToolLine` and `nestedActivity`,
+	// `[singleJob]` (step-less) hits `widgetActivity`, and multi-job `[sequentialChainJob, singleJob]` hits `widgetStepActivity`.
+	const singleJob: AsyncJobState = {
+		asyncId: "detail-sentinel-single",
+		asyncDir: "/tmp/detail-sentinel-single",
+		status: "running",
+		mode: "single",
+		agents: ["worker"],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		currentTool: poison("job-tool"),
+		currentToolStartedAt: 1_500,
+	};
+	const sequentialChainJob: AsyncJobState = {
+		asyncId: "detail-sentinel-chain",
+		asyncDir: "/tmp/detail-sentinel-chain",
+		status: "running",
+		mode: "chain",
+		agents: ["worker"],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		steps: [{ index: 0, agent: "worker", status: "running", currentTool: poison("step-tool"), currentToolStartedAt: 1_500 }],
+	};
+	for (const jobs of [[job], [singleJob], [sequentialChainJob, singleJob]]) {
+		for (const expanded of [false, true]) {
+			const text = buildWidgetLines(jobs, theme, 200, expanded, 3).join("\n");
+			assert.ok(!text.includes(RUNNING_GLYPH_SENTINEL), `${jobs[0]!.asyncId} expanded=${expanded}: ${text}`);
+		}
+	}
+});
+
+test("changing volatile job fields at a fixed frame does not jump any running glyph", () => {
+	const firstGlyph = (line: string | undefined): string => line?.match(BRAILLE_FRAME)?.[0] ?? "";
+	const makeJob = (overrides: Partial<AsyncJobState>): AsyncJobState => ({
+		asyncId: "vol-root",
+		asyncDir: "/tmp/vol-root",
+		status: "running",
+		mode: "parallel",
+		agents: ["worker"],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		toolCount: 1,
+		totalTokens: { total: 10 },
+		activeParallelGroup: true,
+		runningSteps: 1,
+		stepsTotal: 1,
+		steps: [{ index: 0, agent: "worker", status: "running", toolCount: 1, tokens: { total: 10 } }],
+		...overrides,
+	});
+	const baseline = buildWidgetLines([makeJob({})], theme, 160, true, 4);
+	const volatile = buildWidgetLines([makeJob({
+		updatedAt: 9_999,
+		toolCount: 42,
+		totalTokens: { total: 9_999 },
+		lastActivityAt: 8_888,
+		steps: [{ index: 0, agent: "worker", status: "running", toolCount: 42, tokens: { total: 9_999 }, currentToolStartedAt: 7_777 }],
+	})], theme, 160, true, 4);
+	const headerBaseline = firstGlyph(baseline.find((line) => BRAILLE_FRAME.test(line)));
+	const headerVolatile = firstGlyph(volatile.find((line) => BRAILLE_FRAME.test(line)));
+	assert.ok(headerBaseline, baseline.join("\n"));
+	assert.equal(headerVolatile, headerBaseline);
+	const stepBaseline = firstGlyph(baseline.find((line) => line.includes("worker") && BRAILLE_FRAME.test(line)));
+	const stepVolatile = firstGlyph(volatile.find((line) => line.includes("worker") && BRAILLE_FRAME.test(line)));
+	assert.equal(stepVolatile, stepBaseline);
 });

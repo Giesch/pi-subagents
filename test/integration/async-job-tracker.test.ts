@@ -6,11 +6,12 @@ import * as path from "node:path";
 import { afterEach, describe, it, type TestContext } from "node:test";
 import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
 import { getArtifactsDir } from "../../src/shared/artifacts.ts";
-import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, type ControlEvent } from "../../src/shared/types.ts";
+import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, SUBAGENT_JOBS_CHANGED_EVENT, WIDGET_KEY, type ControlEvent } from "../../src/shared/types.ts";
 import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import { EXTERNAL_JOB_BRIDGE_REQUEST_DIR } from "../../src/runs/shared/external-job-bridge.ts";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolveSupervisorChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
 import { SubagentFleetComponent } from "../../src/tui/fleet.ts";
+import { inlineWorkflowRenderKey, setInlineWorkflowCoverage } from "../../src/tui/render.ts";
 import { createNestedRoute, writeNestedEvent } from "../../src/runs/shared/nested-events.ts";
 import { resolveSubagentRunId } from "../../src/runs/background/run-id-resolver.ts";
 import { registerProgramStatusReporter } from "../../src/integrations/program-status.ts";
@@ -37,6 +38,7 @@ interface AsyncJobTrackerModule {
 		},
 	): {
 		ensurePoller(): void;
+		suspendWidgets(): void;
 		resetJobs(ctx?: unknown): void;
 		restoreActiveJobs(ctx?: unknown): void;
 		handleStarted(data: unknown): void;
@@ -254,6 +256,79 @@ function createUiContext() {
 			return renderRequests;
 		},
 	};
+}
+
+const widgetTheme = {
+	fg: (_name: string, text: string) => text,
+	bold: (text: string) => text,
+	getThinkingBorderColor: (_level: string) => (text: string) => text,
+};
+
+type MountedWidgetComponent = { render(width: number): string[]; dispose?(): void };
+type WidgetFactory = (tui: { requestRender(): void }, theme: typeof widgetTheme) => MountedWidgetComponent;
+
+// Simulates interactive Pi TUI: `setWidget` mounts the component, `tui.requestRender()` schedules a
+// delayed paint (`paintDelayMs`), and `ctx.ui.requestRender` is omitted so animation uses the widget bridge.
+function createMountingUiContext(paintDelayMs = 5) {
+	let component: MountedWidgetComponent | undefined;
+	let mounts = 0;
+	let tuiRenderRequests = 0;
+	let selfPaints = 0;
+	const glyphs: string[] = [];
+	const requestTimes: number[] = [];
+	const firstRunningGlyph = (lines: string[]): string => lines.join("\n").match(/[\u2800-\u28ff\u25cf]/)?.[0] ?? "";
+	const paint = (): void => {
+		if (!component) return;
+		const lines = component.render(120);
+		const glyph = firstRunningGlyph(lines);
+		if (glyph) glyphs.push(glyph);
+	};
+	const tui = {
+		requestRender: () => {
+			tuiRenderRequests += 1;
+			requestTimes.push(Date.now());
+			setTimeout(() => {
+				selfPaints += 1;
+				paint();
+			}, paintDelayMs);
+		},
+	};
+	const ctx = {
+		hasUI: true,
+		ui: {
+			theme: widgetTheme,
+			getToolsExpanded: () => false,
+			setWidget: (_key: string, factory: WidgetFactory | undefined) => {
+				if (!factory) {
+					component?.dispose?.();
+					component = undefined;
+					return;
+				}
+				mounts += 1;
+				component?.dispose?.();
+				component = factory(tui, widgetTheme);
+				paint();
+			},
+		},
+	};
+	return {
+		ctx,
+		externalRender: () => paint(),
+		get component() { return component; },
+		get mounts() { return mounts; },
+		get tuiRenderRequests() { return tuiRenderRequests; },
+		get selfPaints() { return selfPaints; },
+		get glyphs() { return glyphs; },
+		get requestTimes() { return requestTimes; },
+	};
+}
+
+function writeRunningStatus(runDir: string, runId: string, now: number, state = "running"): void {
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+		runId, mode: "single", state, startedAt: 1000, lastUpdate: now,
+		steps: [{ agent: "worker", status: state === "running" ? "running" : "complete", startedAt: 1000 }],
+	}), "utf-8");
 }
 
 describe("async job tracker", { skip: !available ? "pi packages not available" : undefined }, () => {
@@ -516,13 +591,14 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		}
 	});
 
-	it("rebuilds the async widget on quiet animation ticks without a UI requestRender bridge", async () => {
+	it("does not animate the widget without a mounted bridge or UI requestRender", async () => {
 		const asyncRoot = createTempDir("pi-async-job-widget-animation-");
 		try {
 			const state = createState();
 			const ui = createUiContext();
 			const recorder = createEventRecorder();
-			const tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 10 });
+			// Keep the liveness sweep out of the test window.
+			const tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 10_000 });
 			const ctx = {
 				...ui.ctx,
 				ui: {
@@ -534,11 +610,13 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			tracker.resetJobs(ctx as never);
 			tracker.handleStarted({ id: "run-animating", asyncDir: path.join(asyncRoot, "run-animating"), agent: "worker" });
 			await waitForCondition(() => state.asyncJobs.get("run-animating")?.status === "running", "initial running status refresh");
+			// Wait past the 25 ms widget-rerender debounce before recording the baseline.
+			await new Promise((resolve) => setTimeout(resolve, 80));
 			const widgetCount = ui.widgets.length;
 
-			await waitForCondition(() => ui.widgets.length > widgetCount, "animation tick widget rebuild", 1300);
-			assert.equal(ui.renderRequests, 0, "test fixture requestRender bridge must stay unavailable");
-			assert.notEqual(ui.widgets.at(-1), undefined, "running widget should be rebuilt, not cleared");
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			assert.equal(ui.widgets.length, widgetCount, "no animation-only widget replacements without a repaint bridge");
+			assert.equal(ui.renderRequests, 0, "no animation repaint requests without a repaint bridge");
 		} finally {
 			removeTempDir(asyncRoot);
 		}
@@ -965,7 +1043,7 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		}
 	});
 
-	it("does not request quiet running widget renders on every liveness tick", async () => {
+	it("animates a quiet running widget via requestRender without replacing the widget", async () => {
 		const asyncRoot = createTempDir("pi-async-job-quiet-widget-");
 		try {
 			const runDir = path.join(asyncRoot, "quiet-run");
@@ -981,19 +1059,20 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			const state = createState();
 			const ui = createUiContext();
 			const tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, {
-				pollIntervalMs: 10,
+				pollIntervalMs: 10_000,
 				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
 			});
 			tracker.resetJobs(ui.ctx as never);
 			tracker.handleStarted({ id: "quiet-run", asyncDir: runDir, agent: "worker" });
 
-			const rendersAfterStart = ui.renderRequests;
 			await waitForCondition(() => state.asyncJobs.get("quiet-run")?.status === "running", "quiet running job refresh");
-			await waitForCondition(() => ui.renderRequests > rendersAfterStart, "quiet running widget redraw");
-			const renderRequests = ui.renderRequests;
-			await new Promise((resolve) => setTimeout(resolve, 120));
+			// Wait past the 25 ms widget-rerender debounce before measuring animation.
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			const widgetsAfterRunning = ui.widgets.length;
+			const rendersAfterRunning = ui.renderRequests;
 
-			assert.equal(ui.renderRequests, renderRequests);
+			await waitForCondition(() => ui.renderRequests >= rendersAfterRunning + 3, "quiet running animation repaints", 1000);
+			assert.equal(ui.widgets.length, widgetsAfterRunning, "animation ticks must not replace the widget component");
 			tracker.resetJobs();
 		} finally {
 			removeTempDir(asyncRoot);
@@ -1388,6 +1467,49 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		}
 	});
 
+	it("drops a pending debounced widget rerender once a direct rerender paints the same state", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-async-job-tracker-debounce-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-debounce");
+			fs.mkdirSync(runDir, { recursive: true });
+			const writeStatus = (lastUpdate: number, toolCount?: number) => fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-debounce", mode: "single", state: "running", startedAt: 1000, lastUpdate,
+				...(toolCount !== undefined ? { toolCount } : {}),
+				steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+			}), "utf-8");
+			writeStatus(1000);
+			const watchCallbacks: Array<() => void> = [];
+			const watch: typeof fs.watch = ((watchPath: fs.PathLike, listener: fs.WatchListener<string>) => {
+				if (String(watchPath) === runDir) watchCallbacks.push(() => listener("change", "status.json"));
+				return { close() {}, on() { return this; }, unref() {} } as unknown as fs.FSWatcher;
+			}) as typeof fs.watch;
+			const ui = createUiContext();
+			const state = createState();
+			tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, { pollIntervalMs: 1_000_000, watch });
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-debounce", asyncDir: runDir, agent: "worker" });
+			t.mock.timers.tick(200);
+			assert.ok(watchCallbacks.length > 0, "the run directory should be watched");
+
+			writeStatus(2000, 1);
+			for (const callback of [...watchCallbacks]) callback();
+			// Advance one 25 ms `EVENT_REFRESH_DEBOUNCE_MS` step so `refreshJob` runs and arms `widgetRerenderTimer`.
+			t.mock.timers.tick(25);
+			assert.equal(state.asyncJobs.get("run-debounce")?.toolCount, 1, "the debounced job refresh loads the change");
+			const widgetsBeforeDirect = ui.widgets.length;
+			tracker.refreshWidget(ui.ctx as never);
+			assert.equal(ui.widgets.length, widgetsBeforeDirect + 1, "the direct rerender paints the changed state");
+
+			t.mock.timers.tick(200);
+			assert.equal(ui.widgets.length, widgetsBeforeDirect + 1, "the superseded debounced rerender must not rebuild the same state again");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
 	it("requests quiet animation repaints without rebuilding widgets and stops at terminal status", async () => {
 		const asyncRoot = createTempDir("pi-async-job-tracker-");
 		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
@@ -1449,6 +1571,105 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			await new Promise((resolve) => setTimeout(resolve, 35));
 			assert.equal(ui.widgets.length, widgetsAfterTerminal, "terminal-only jobs must not rebuild on the cadence");
 			assert.equal(ui.renderRequests, requestsAfterTerminal, "terminal-only jobs must not request cadence repaints");
+		} finally {
+			tracker?.resetJobs();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("animates a job with a running step under a non-running workflow parent", async () => {
+		const asyncRoot = createTempDir("pi-async-job-live-step-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-live-step");
+			fs.mkdirSync(runDir, { recursive: true });
+			// Top-level state stays "queued" while a child step is "running", which `runningJobIds` alone does not track.
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-live-step", mode: "workflow", state: "queued", startedAt: 1000, lastUpdate: 2000,
+				steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+			}), "utf-8");
+
+			const state = createState();
+			const ui = createUiContext();
+			const recorder = createEventRecorder();
+			tracker = createTracker(recorder.pi, state as never, asyncRoot, {
+				pollIntervalMs: 10_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-live-step", asyncDir: runDir, mode: "workflow", agents: ["worker"] });
+			await waitForCondition(() => state.asyncJobs.get("run-live-step")?.steps?.some((step: { status?: string }) => step.status === "running") === true, "running-step status refresh");
+			// Wait past the 25 ms widget-rerender debounce before measuring animation.
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			const widgetsAfterRunning = ui.widgets.length;
+			const rendersAfterRunning = ui.renderRequests;
+
+			await waitForCondition(() => ui.renderRequests >= rendersAfterRunning + 3, "running-step animation repaints", 1000);
+			assert.equal(ui.widgets.length, widgetsAfterRunning, "animation ticks must not replace the widget component");
+			tracker.resetJobs();
+		} finally {
+			tracker?.resetJobs();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("stops the animation timer immediately when widgets are suspended for compaction", async () => {
+		const asyncRoot = createTempDir("pi-async-job-suspend-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-suspend");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-suspend", mode: "single", state: "running", startedAt: 1000, lastUpdate: 2000,
+				steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+			}), "utf-8");
+
+			const state = createState();
+			const ui = createUiContext();
+			const recorder = createEventRecorder();
+			tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 10000 });
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-suspend", asyncDir: runDir, agent: "worker" });
+			await waitForCondition(() => state.asyncJobs.get("run-suspend")?.status === "running", "running status refresh");
+			await waitForCondition(() => ui.renderRequests > 0, "self-driven animation repaint", 500);
+
+			(state as { widgetsSuspended?: boolean }).widgetsSuspended = true;
+			tracker.suspendWidgets();
+			const requestsAtSuspend = ui.renderRequests;
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(ui.renderRequests, requestsAtSuspend, "suspended widgets must not wake the animation timer");
+		} finally {
+			tracker?.resetJobs();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("never animates or emits widget snapshots in RPC mode", async () => {
+		const asyncRoot = createTempDir("pi-async-job-rpc-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-rpc");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-rpc", mode: "single", state: "running", startedAt: 1000, lastUpdate: 2000,
+				steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+			}), "utf-8");
+
+			const state = createState();
+			const ui = createUiContext();
+			const ctx = { ...ui.ctx, mode: "rpc", ui: { ...ui.ctx.ui, requestRender: undefined } };
+			const recorder = createEventRecorder();
+			tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 10000 });
+			tracker.resetJobs(ctx as never);
+			tracker.handleStarted({ id: "run-rpc", asyncDir: runDir, agent: "worker" });
+			await waitForCondition(() => state.asyncJobs.get("run-rpc")?.status === "running", "running status refresh");
+			// Wait past the 25 ms widget-rerender debounce before recording the baseline.
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			const widgetsAfterRunning = ui.widgets.length;
+
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			assert.equal(ui.widgets.length, widgetsAfterRunning, "RPC mode must not emit animation-cadence widget snapshots");
+			assert.equal(ui.renderRequests, 0, "RPC mode has no repaint bridge to request");
 		} finally {
 			tracker?.resetJobs();
 			removeTempDir(asyncRoot);
@@ -2588,6 +2809,404 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			assert.equal((delivered[0] as { status?: string }).status, "stopped");
 			assert.ok(diagnostics.some(([message]) => message === "Failed to emit async child status event:"));
 		} finally {
+			removeTempDir(asyncRoot);
+		}
+	});
+});
+
+describe("async job tracker mounted-widget animation", { skip: !available ? "pi packages not available" : undefined }, () => {
+	// Step mock timers in small increments so chained timeouts reschedule at intermediate timestamps.
+	const tickBy = (timers: TestContext["mock"]["timers"], totalMs: number, stepMs = 8): void => {
+		for (let elapsed = 0; elapsed < totalMs; elapsed += stepMs) timers.tick(Math.min(stepMs, totalMs - elapsed));
+	};
+
+	it("self-drives idle animation on an 80 ms cadence without self-coalescing to ~92 ms", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-idle-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-idle");
+			writeRunningStatus(runDir, "run-idle", 1000);
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-idle", asyncDir: runDir, agent: "worker" });
+			// Flush initial job refresh and debounced widget mount.
+			tickBy(t.mock.timers, 60);
+			ui.requestTimes.length = 0;
+
+			tickBy(t.mock.timers, 560);
+			const times = ui.requestTimes;
+			assert.ok(times.length >= 5, `expected >=5 self-driven repaints, got ${times.length}`);
+			const gaps = times.slice(1).map((time, index) => time - times[index]!);
+			for (const gap of gaps) {
+				assert.ok(gap >= 72 && gap <= 88, `idle animation gap ${gap}ms must stay ~80ms, not ~92ms`);
+			}
+			const frames = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f";
+			const distinct = new Set(ui.glyphs.slice(-6));
+			assert.ok(distinct.size >= 3 && [...distinct].every((glyph) => frames.includes(glyph)), "idle glyph should rotate through Braille frames");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("coalesces with external 80 ms Pi renders and issues zero tracker repaints", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-coalesce-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-coalesce");
+			writeRunningStatus(runDir, "run-coalesce", 1000);
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-coalesce", asyncDir: runDir, agent: "worker" });
+			tickBy(t.mock.timers, 60);
+			ui.requestTimes.length = 0;
+
+			for (let i = 0; i < 7; i++) {
+				ui.externalRender();
+				tickBy(t.mock.timers, 80);
+			}
+			assert.equal(ui.requestTimes.length, 0, "tracker must issue zero repaint requests while Pi renders at 80ms");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("takes over driving animation within ~100 ms after external renders stop, without remounting", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-takeover-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-takeover");
+			writeRunningStatus(runDir, "run-takeover", 1000);
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-takeover", asyncDir: runDir, agent: "worker" });
+			tickBy(t.mock.timers, 60);
+			for (let i = 0; i < 4; i++) { ui.externalRender(); tickBy(t.mock.timers, 80); }
+			const mountsBefore = ui.mounts;
+			ui.requestTimes.length = 0;
+
+			tickBy(t.mock.timers, 120);
+			assert.ok(ui.requestTimes.length >= 1, "tracker should resume animation within ~100ms of external renders stopping");
+			assert.equal(ui.mounts, mountsBefore, "takeover must not replace/remount the widget component");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("keeps animating across a queued -> running transition via the unknown bridge state", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-queued-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-queued");
+			// Initial queued paint sets hasAnimatedGlyph=false; the running update resets it to "unknown".
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-queued", mode: "single", state: "queued", startedAt: 1000, lastUpdate: 1000,
+				steps: [{ agent: "worker", status: "pending", startedAt: 1000 }],
+			}), "utf-8");
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 50,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-queued", asyncDir: runDir, agent: "worker" });
+			tickBy(t.mock.timers, 40);
+
+			writeRunningStatus(runDir, "run-queued", 2000);
+			tickBy(t.mock.timers, 120);
+			ui.requestTimes.length = 0;
+			ui.glyphs.length = 0;
+
+			tickBy(t.mock.timers, 320);
+			assert.ok(ui.requestTimes.length >= 2, "tracker must keep animating after queued -> running");
+			const frames = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f";
+			assert.ok(ui.glyphs.some((glyph) => frames.includes(glyph)), "a Braille spinner should appear once running");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("stops animating after the last running workflow is dismissed, releasing its running id", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-dismiss-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-dismiss");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-dismiss", mode: "workflow", state: "running", startedAt: 1000, lastUpdate: 1000,
+				steps: [{ workflowKey: "lane-a", agent: "worker", status: "running" }],
+			}), "utf-8");
+			const ui = createMountingUiContext(5);
+			const state = createState();
+			tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-dismiss", asyncDir: runDir, mode: "workflow", agents: ["worker"] });
+			tickBy(t.mock.timers, 60);
+			assert.ok(ui.requestTimes.length >= 1, "a running workflow should animate before dismissal");
+
+			tracker.dismissJob(["run-dismiss"], ui.ctx as never);
+			assert.equal(state.asyncJobs.size, 0, "dismiss removes the job from the live set");
+			const requestsAfterDismiss = ui.requestTimes.length;
+			tickBy(t.mock.timers, 320);
+			assert.equal(ui.requestTimes.length, requestsAfterDismiss, "dismissing the last run must stop the animation timer, not leak a running id");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("tears down a headless dismissal without repainting, leaving no watcher or running id", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-headless-dismiss-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-headless-dismiss");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-headless-dismiss", mode: "workflow", state: "running", startedAt: 1000, lastUpdate: 1000,
+				steps: [{ workflowKey: "lane-a", agent: "worker", status: "running" }],
+			}), "utf-8");
+			const openWatchers = new Set<object>();
+			// Track only the run directory's watchers; `rootWatcher` stays open across individual job dismissals.
+			const watch: typeof fs.watch = ((watchPath: fs.PathLike) => {
+				const watcher = { close() { openWatchers.delete(watcher); }, on() { return this; }, unref() {} };
+				if (String(watchPath).includes("run-headless-dismiss")) openWatchers.add(watcher);
+				return watcher as unknown as fs.FSWatcher;
+			}) as typeof fs.watch;
+			const ui = createMountingUiContext(5);
+			const state = createState();
+			const recorder = createEventRecorder();
+			let jobsChanged = 0;
+			tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 1_000_000, watch, onJobsChanged: () => { jobsChanged += 1; } });
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-headless-dismiss", asyncDir: runDir, mode: "workflow", agents: ["worker"] });
+			tickBy(t.mock.timers, 60);
+			assert.ok(openWatchers.size > 0, "a running job should hold a status watcher before dismissal");
+
+			const mountsBefore = ui.mounts;
+			const requestsBefore = ui.tuiRenderRequests;
+			const jobsChangedBefore = jobsChanged;
+			const eventsBefore = recorder.events.filter((event) => event.channel === SUBAGENT_JOBS_CHANGED_EVENT).length;
+			const noRepaint = () => { throw new Error("headless dismiss must not repaint the widget"); };
+			const headlessCtx = { hasUI: false, ui: { setWidget: noRepaint, requestRender: noRepaint, getToolsExpanded: noRepaint } };
+			tracker.dismissJob(["run-headless-dismiss"], headlessCtx as never);
+
+			assert.equal(state.asyncJobs.size, 0, "headless dismiss removes the job from the live set");
+			assert.equal(openWatchers.size, 0, "headless dismiss closes the job's watchers");
+			assert.equal(ui.mounts, mountsBefore, "headless dismiss does not remount the widget");
+			assert.equal(jobsChanged, jobsChangedBefore + 1, "headless dismiss still notifies job-change listeners");
+			assert.equal(recorder.events.filter((event) => event.channel === SUBAGENT_JOBS_CHANGED_EVENT).length, eventsBefore + 1, "headless dismiss still emits the jobs-changed event");
+			tickBy(t.mock.timers, 320);
+			assert.equal(ui.tuiRenderRequests, requestsBefore, "a released running id leaves no animation timer to repaint the widget");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("stops with zero wakeups on suspend and at terminal status", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-suspend-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-suspend");
+			writeRunningStatus(runDir, "run-suspend", 1000);
+			const ui = createMountingUiContext(5);
+			const state = createState();
+			tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, {
+				pollIntervalMs: 50,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-suspend", asyncDir: runDir, agent: "worker" });
+			tickBy(t.mock.timers, 60);
+			assert.ok(ui.requestTimes.length >= 0);
+
+			(state as { widgetsSuspended?: boolean }).widgetsSuspended = true;
+			tracker.suspendWidgets();
+			const requestsAtSuspend = ui.requestTimes.length;
+			tickBy(t.mock.timers, 320);
+			assert.equal(ui.requestTimes.length, requestsAtSuspend, "suspended widgets must not wake the animation timer");
+
+			(state as { widgetsSuspended?: boolean }).widgetsSuspended = false;
+			tracker.refreshWidget(ui.ctx as never);
+			tickBy(t.mock.timers, 240);
+			assert.ok(ui.requestTimes.length > requestsAtSuspend, "resume must restart animation");
+
+			writeRunningStatus(runDir, "run-suspend", 3000, "complete");
+			tickBy(t.mock.timers, 120);
+			const requestsAtTerminal = ui.requestTimes.length;
+			tickBy(t.mock.timers, 320);
+			assert.equal(ui.requestTimes.length, requestsAtTerminal, "terminal status must stop the animation timer");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("does not burst at 16 ms to catch up after an event-loop stall", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-stall-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-stall");
+			writeRunningStatus(runDir, "run-stall", 1000);
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-stall", asyncDir: runDir, agent: "worker" });
+			tickBy(t.mock.timers, 60);
+			ui.requestTimes.length = 0;
+
+			// Single 500 ms jump leaves `previousTickTarget` far in the past, simulating an event-loop stall.
+			t.mock.timers.tick(500);
+			ui.requestTimes.length = 0;
+			tickBy(t.mock.timers, 320);
+			const gaps = ui.requestTimes.slice(1).map((time, index) => time - ui.requestTimes[index]!);
+			for (const gap of gaps) {
+				assert.ok(gap >= 64, `post-stall gap ${gap}ms must not be a 16ms catch-up burst`);
+			}
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("keeps animating at cadence after a backward clock step instead of sleeping for the offset", (t) => {
+		// Stub `Date.now` manually because Node's mocked `Date` timer cannot step backward.
+		let nowValue = 10_000;
+		t.mock.method(Date, "now", () => nowValue);
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		const asyncRoot = createTempDir("pi-mounted-backclock-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-backclock");
+			writeRunningStatus(runDir, "run-backclock", 1000);
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-backclock", asyncDir: runDir, agent: "worker" });
+			t.mock.timers.tick(60);
+			// Step clock below `lastExternalRenderAt` (10_000).
+			ui.requestTimes.length = 0;
+			nowValue = 9_000;
+			for (let i = 0; i < 50; i++) { nowValue += 8; t.mock.timers.tick(8); }
+			assert.ok(ui.requestTimes.length >= 3, `backward clock step must not freeze animation, got ${ui.requestTimes.length}`);
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("re-anchors an established idle tick target after a backward clock step", (t) => {
+		// Mock `Date.now` separately so the clock can step backward while timer deadlines keep advancing.
+		let nowValue = 10_000;
+		t.mock.method(Date, "now", () => nowValue);
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		const asyncRoot = createTempDir("pi-mounted-backclock-established-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		const advance = (ms: number) => { for (let elapsed = 0; elapsed < ms; elapsed += 8) { nowValue += 8; t.mock.timers.tick(8); } };
+		try {
+			const runDir = path.join(asyncRoot, "run-backclock-established");
+			writeRunningStatus(runDir, "run-backclock-established", 1000);
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-backclock-established", asyncDir: runDir, agent: "worker" });
+			// Let idle self-ticks establish `previousTickTarget`, then step the clock 1 s behind that target.
+			advance(400);
+			assert.ok(ui.requestTimes.length >= 3, `idle animation must self-tick before the clock step, got ${ui.requestTimes.length}`);
+
+			ui.requestTimes.length = 0;
+			nowValue -= 1_000;
+			const rollbackAt = nowValue;
+			advance(240);
+			assert.ok(ui.requestTimes.length >= 2, `established animation must keep ticking after a backward clock step, got ${ui.requestTimes.length}`);
+			assert.ok(ui.requestTimes[0]! - rollbackAt <= 2 * 80, `first post-rollback tick at +${ui.requestTimes[0]! - rollbackAt}ms must not wait for the clock offset`);
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("re-arms the animation timer when a hidden running spinner becomes visible, without waiting for the liveness sweep", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-rearm-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const parentDir = path.join(asyncRoot, "wf-parent");
+			const childDir = path.join(asyncRoot, "wf-child");
+			fs.mkdirSync(parentDir, { recursive: true });
+			fs.mkdirSync(childDir, { recursive: true });
+			fs.writeFileSync(path.join(parentDir, "status.json"), JSON.stringify({
+				runId: "wf-parent", mode: "workflow", state: "running", startedAt: 1000, lastUpdate: 1000,
+				steps: [{ workflowKey: "lane-a", agent: "worker", status: "running" }],
+			}), "utf-8");
+			fs.writeFileSync(path.join(childDir, "status.json"), JSON.stringify({
+				runId: "wf-child", mode: "single", state: "running", startedAt: 1000, lastUpdate: 1000,
+				parentWorkflowRunId: "wf-parent",
+				steps: [{ agent: "child-worker", status: "running", startedAt: 1000 }],
+			}), "utf-8");
+
+			const ui = createMountingUiContext(5);
+			const state = createState();
+			tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "wf-parent", asyncDir: parentDir, mode: "workflow", agents: ["worker"] });
+			tracker.handleStarted({ id: "wf-child", asyncDir: childDir, mode: "single", agent: "child-worker", parentWorkflowRunId: "wf-parent" });
+			tickBy(t.mock.timers, 60);
+
+			const parent = state.asyncJobs.get("wf-parent");
+			const child = state.asyncJobs.get("wf-child");
+			assert.ok(parent && child, "workflow parent and child must be tracked");
+
+			setInlineWorkflowCoverage(ui.ctx.ui as never, new Map([["wf-parent", inlineWorkflowRenderKey(parent as never, [child as never])]]));
+			tickBy(t.mock.timers, 40);
+			ui.requestTimes.length = 0;
+			tickBy(t.mock.timers, 240);
+			assert.equal(ui.requestTimes.length, 0, "a fully covered workflow shows no spinner, so the timer must be idle");
+
+			setInlineWorkflowCoverage(ui.ctx.ui as never, new Map());
+			tickBy(t.mock.timers, 200);
+			assert.ok(ui.requestTimes.length >= 2, `tracker must resume driving animation after coverage revoke, got ${ui.requestTimes.length}`);
+		} finally {
+			tracker?.dispose();
 			removeTempDir(asyncRoot);
 		}
 	});

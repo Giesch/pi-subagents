@@ -28,6 +28,7 @@ import { formatContextUsage, formatTokens, formatUsage, formatDuration, formatMo
 import { getDisplayItems, getSingleResultOutput, PROMPT_REDACTED } from "../shared/utils.ts";
 import { flatToLogicalStepIndex } from "../runs/background/parallel-groups.ts";
 import { formatNestedAggregate } from "../runs/shared/nested-render.ts";
+import { hasLiveNestedDescendants } from "../runs/shared/nested-events.ts";
 import { aggregateStepStatus, formatActivityAge, formatActivityLabel, formatAgentRunningLabel, formatParallelOutcome } from "../shared/status-format.ts";
 import { contextModeBadge, contextModePrefix } from "../runs/shared/context-mode.ts";
 import { shouldSuppressSingleStep, stripRepeatedAgentPrefix, withDuplicateLabelDiscriminators } from "./render-helpers.ts";
@@ -201,6 +202,15 @@ function wrapPlainText(text: string, maxWidth: number): string[] {
 
 const RUNNING_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const STATIC_RUNNING_GLYPH = "●";
+// Single-column placeholder (U+FFFC; width 1, outside Nerd Font PUA) emitted while building a widget
+// template so animation ticks can swap spinner frames without recomputing layout.
+const RUNNING_GLYPH_SENTINEL = "\uFFFC";
+let activeTemplateGlyph: string | undefined;
+
+// Prevent unsanitized widget text containing U+FFFC from being replaced as spinners.
+function stripGlyphSentinel(text: string): string {
+	return text.includes(RUNNING_GLYPH_SENTINEL) ? text.replaceAll(RUNNING_GLYPH_SENTINEL, " ") : text;
+}
 
 type ProgressSeedSource = Partial<Pick<AgentProgress, "index" | "toolCount" | "tokens" | "durationMs" | "lastActivityAt" | "currentToolStartedAt" | "turnCount">>;
 
@@ -215,12 +225,13 @@ function runningSeed(...values: Array<number | undefined>): number | undefined {
 
 function runningGlyph(seed?: number): string {
 	if (seed === undefined) return STATIC_RUNNING_GLYPH;
+	if (activeTemplateGlyph !== undefined) return activeTemplateGlyph;
 	return RUNNING_FRAMES[Math.abs(seed) % RUNNING_FRAMES.length]!;
 }
 
 function animatedSeed(seed: number | undefined, frame: number | undefined): number | undefined {
-	if (frame === undefined) return seed;
-	return (seed ?? 0) + frame;
+	// Ignore volatile metric seeds during framed renders so all spinners advance in lockstep.
+	return frame !== undefined ? frame : seed;
 }
 
 function progressRunningSeed(progress: ProgressSeedSource | undefined): number | undefined {
@@ -290,7 +301,7 @@ const liveOutputWordSignalPattern = /\b(?:access denied|denied|error|exception|f
 const liveOutputCodeSignalPattern = /\bE[A-Z0-9_]{2,}\b/;
 
 function oneLine(text: string): string {
-	return text.replace(ansiEscapePattern, "").replace(/\s+/g, " ").trim();
+	return stripGlyphSentinel(text.replace(ansiEscapePattern, "").replace(/\s+/g, " ").trim());
 }
 
 const COMPACT_TASK_MAX_CHARS = 96;
@@ -298,7 +309,7 @@ const COMPACT_TASK_MAX_CHARS = 96;
 /** Display label for a child run: the derived session name (agent + task
  *  excerpt) when the launcher provided one, else the bare agent name. */
 function childDisplayName(result: { agent?: string; sessionName?: string } | undefined, fallback = "subagent"): string {
-	return result?.sessionName?.trim() || result?.agent || fallback;
+	return stripGlyphSentinel(result?.sessionName?.trim() || result?.agent || fallback);
 }
 
 export function compactTaskText(task: string | undefined, label?: string): string | undefined {
@@ -654,10 +665,11 @@ function widgetLaneDetailLines(job: AsyncJobState, theme: Theme, projection?: Wo
 
 function workflowPreflightLines(job: AsyncJobState): string[] {
 	if (job.mode !== "workflow" || !job.preflight) return [];
+	// `formatWorkflowPreflight` strips C0/DEL controls only, not U+FFFC.
 	return [
 		...formatWorkflowPreflight(job.preflight, { indent: "  " }).split("\n"),
 		...(job.workflow?.preflightWarnings ? formatWorkflowPreflightWarnings(job.workflow.preflightWarnings, { indent: "  " }).split("\n") : []),
-	];
+	].map(stripGlyphSentinel);
 }
 
 function workflowLabelForResult(details: Details, resultIndex: number): string | undefined {
@@ -673,12 +685,12 @@ function workflowLabelForResult(details: Details, resultIndex: number): string |
 	return details.workflowGraph ? visit(details.workflowGraph.nodes) : undefined;
 }
 
-function reportedProgressRow(progress: Pick<AgentProgress, "progressText" | "progressUpdatedAt">, theme: Theme, indent: string, width: number): string | undefined {
+function reportedProgressRow(progress: Pick<AgentProgress, "progressText" | "progressUpdatedAt">, theme: Theme, indent: string, width: number, now = Date.now()): string | undefined {
 	const text = progress.progressText?.trim();
 	if (!text) return undefined;
 	let updated = "";
 	if (progress.progressUpdatedAt !== undefined) {
-		const age = formatActivityAge(Math.max(0, Date.now() - progress.progressUpdatedAt));
+		const age = formatActivityAge(Math.max(0, now - progress.progressUpdatedAt));
 		updated = age === "now" ? " · updated now" : ` · updated ${age} ago`;
 	}
 	return truncLine(theme.fg("dim", `${indent}progress: ${sanitizeDisplayText(text)}${updated}`), width);
@@ -873,9 +885,10 @@ function formatCurrentToolLine(
 	const durationSuffix = progress.currentToolStartedAt !== undefined && snapshotNow !== undefined
 		? ` | ${formatDuration(Math.max(0, snapshotNow - progress.currentToolStartedAt))}`
 		: "";
+	const toolName = stripGlyphSentinel(progress.currentTool);
 	return toolArgsPreview
-		? `${progress.currentTool}: ${toolArgsPreview}${durationSuffix}`
-		: `${progress.currentTool}${durationSuffix}`;
+		? `${toolName}: ${toolArgsPreview}${durationSuffix}`
+		: `${toolName}${durationSuffix}`;
 }
 
 function buildLiveStatusLine(progress: Pick<AgentProgress, "activityState" | "lastActivityAt">, snapshotNow?: number): string | undefined {
@@ -955,7 +968,7 @@ function semanticResultPresentation(input: {
 	thinking?: ThinkingLevel;
 }): ResultPresentation {
 	if (input.running) {
-		const glyph = input.frame !== undefined ? runningGlyph((input.seed ?? 0) + input.frame) : runningGlyph(input.seed);
+		const glyph = input.frame !== undefined ? runningGlyph(input.frame) : runningGlyph(input.seed);
 		return { glyph, label: "running", tone: "accent", ...(input.thinking ? { thinking: input.thinking } : {}) };
 	}
 	if (input.detached) return { glyph: "■", label: "detached", tone: "warning" };
@@ -1187,15 +1200,15 @@ export function widgetRenderKey(job: AsyncJobState, expanded = false): string {
 
 function formatWidgetAgents(agents: string[]): string {
 	const distinct = [...new Set(agents)];
-	if (distinct.length === 1 && agents.length > 1) return `${distinct[0]} ×${agents.length}`;
-	if (agents.length > 3) return `${agents.slice(0, 2).join(", ")} +${agents.length - 2} more`;
-	return agents.join(", ");
+	if (distinct.length === 1 && agents.length > 1) return stripGlyphSentinel(`${distinct[0]} ×${agents.length}`);
+	if (agents.length > 3) return stripGlyphSentinel(`${agents.slice(0, 2).join(", ")} +${agents.length - 2} more`);
+	return stripGlyphSentinel(agents.join(", "));
 }
 
 function widgetJobName(job: AsyncJobState): string {
 	if (job.mode === "parallel") return "parallel";
 	if (job.mode === "chain") return "chain";
-	if (job.mode === "single" && job.agents?.length === 1) return job.agents[0]!;
+	if (job.mode === "single" && job.agents?.length === 1) return stripGlyphSentinel(job.agents[0]!);
 	if (job.agents?.length) return formatWidgetAgents(job.agents);
 	return job.mode ?? "subagent";
 }
@@ -1211,7 +1224,7 @@ function isCompletedWidgetStepStatus(status: AsyncJobStep["status"]): boolean {
 }
 
 function singleChildAgentName(job: AsyncJobState, step: AsyncJobStep): string {
-	return job.agents?.length === 1 ? job.agents[0]! : step.agent || widgetJobName(job);
+	return stripGlyphSentinel(job.agents?.length === 1 ? job.agents[0]! : step.agent || widgetJobName(job));
 }
 
 function hasSingleChildDetailEvidence(job: AsyncJobState, step: AsyncJobStep): boolean {
@@ -1261,8 +1274,8 @@ export function stepTaskSummary(step: { description?: string; label?: string; se
 
 function widgetActivity(job: AsyncJobState): string {
 	const facts: string[] = [];
-	if (job.currentTool && job.currentToolStartedAt !== undefined && job.updatedAt !== undefined) facts.push(`${job.currentTool} ${formatDuration(Math.max(0, job.updatedAt - job.currentToolStartedAt))}`);
-	else if (job.currentTool) facts.push(job.currentTool);
+	if (job.currentTool && job.currentToolStartedAt !== undefined && job.updatedAt !== undefined) facts.push(`${stripGlyphSentinel(job.currentTool)} ${formatDuration(Math.max(0, job.updatedAt - job.currentToolStartedAt))}`);
+	else if (job.currentTool) facts.push(stripGlyphSentinel(job.currentTool));
 	if (job.currentPath) facts.push(shortenPath(job.currentPath));
 	if (job.turnCount !== undefined) facts.push(`${job.turnCount} turns`);
 	if (job.toolCount !== undefined) facts.push(`${job.toolCount} tools`);
@@ -1375,18 +1388,18 @@ function workflowChecklistItemPriority(state: WorkflowChecklistState): number {
 }
 
 function workflowChecklistItemLine(item: WorkflowChecklistItem, theme: Theme, indent: string, frame: number | undefined, includeError: boolean): string {
-	const identity = [item.label, item.agent && item.agent !== item.label ? item.agent : undefined].filter(Boolean).join(" · ");
+	const identity = stripGlyphSentinel([item.label, item.agent && item.agent !== item.label ? item.agent : undefined].filter(Boolean).join(" · "));
 	const context = contextModeBadge(theme, item.context);
 	const state = item.state === "complete" ? "" : ` ${theme.fg("dim", `· ${workflowChecklistStateLabel(item.state)}`)}`;
-	const details = [
+	const details = stripGlyphSentinel([
 		item.currentTool ? `${item.currentTool}${item.durationMs !== undefined ? ` ${formatDuration(item.durationMs)}` : ""}` : undefined,
 		!item.currentTool && item.currentPath ? shortenPath(item.currentPath) : undefined,
 		!item.currentTool && item.durationMs !== undefined ? formatDuration(item.durationMs) : undefined,
 		item.toolCount !== undefined ? `${item.toolCount} tools` : undefined,
 		item.outputName ? `out:${item.outputName}` : undefined,
 		includeError && item.error ? `error:${oneLine(item.error)}` : undefined,
-	].filter(Boolean).join(" · ");
-	return `${indent}${workflowChecklistGlyph(item, theme, frame)} ${theme.bold(identity || item.key)}${context}${state}${details ? ` ${theme.fg("dim", `· ${details}`)}` : ""}`;
+	].filter(Boolean).join(" · "));
+	return `${indent}${workflowChecklistGlyph(item, theme, frame)} ${theme.bold(stripGlyphSentinel(identity || item.key))}${context}${state}${details ? ` ${theme.fg("dim", `· ${details}`)}` : ""}`;
 }
 
 const COLLAPSED_WORKFLOW_PHASE_LIMIT = 4;
@@ -1408,7 +1421,9 @@ function workflowChecklistWidgetLines(checklist: WorkflowChecklistProjection | u
 	const includeBottleneckOutput = options.includeBottleneckOutput ?? expanded;
 	const includeItemErrors = options.includeItemErrors ?? true;
 	const lines = includeSummary ? [`${indent}${theme.fg("dim", `Checklist ${formatWorkflowChecklistSummary(checklist)}`)}`] : [];
-	const bottleneck = formatWorkflowChecklistBottleneck(checklist.bottleneck, { includeOutput: includeBottleneckOutput, includeError: !expanded });
+	// `item.context` reaches `formatWorkflowChecklistBottleneck` without `sanitizeDisplayText`.
+	const bottleneckText = formatWorkflowChecklistBottleneck(checklist.bottleneck, { includeOutput: includeBottleneckOutput, includeError: !expanded });
+	const bottleneck = bottleneckText !== undefined ? stripGlyphSentinel(bottleneckText) : undefined;
 	const tone = checklist.bottleneck?.state === "blocked" || checklist.bottleneck?.state === "failed" ? "error" : checklist.bottleneck?.state === "running" ? "accent" : "warning";
 	const bottleneckLine = bottleneck ? `${indent}${theme.fg(tone, `bottleneck · ${bottleneck}`)}` : undefined;
 	const liveExpanded = expanded && options.liveWidget === true;
@@ -1432,7 +1447,7 @@ function workflowChecklistWidgetLines(checklist: WorkflowChecklistProjection | u
 			toolCount: phaseItem?.toolCount,
 			currentToolStartedAt: phaseItem?.currentToolStartedAt,
 		}, theme, frame);
-		lines.push(`${indent}${glyph} ${theme.bold(formatWorkflowChecklistPhase(phase))}`);
+		lines.push(`${indent}${glyph} ${theme.bold(stripGlyphSentinel(formatWorkflowChecklistPhase(phase)))}`);
 		if (expanded) {
 			const items = [...phase.items].sort((left, right) => workflowChecklistItemPriority(left.state) - workflowChecklistItemPriority(right.state));
 			const line = (item: WorkflowChecklistItem): string => workflowChecklistItemLine(item, theme, `${indent}  `, frame, includeItemErrors || item.kind === "host");
@@ -1573,11 +1588,11 @@ function compactWorkflowLaneLine(row: CompactWorkflowLaneRow, theme: Theme, inde
 		row.expectedOutput,
 		!row.mode && row.label ? row.label : undefined,
 	].filter((value): value is string => Boolean(value));
-	return `${indent}${workflowChecklistGlyph({ state: row.state, durationMs: row.durationMs, toolCount: row.toolUses, thinking: row.thinking }, theme, frame)} ${theme.bold(row.key)}${owner ? ` ${theme.fg("dim", `· ${owner}`)}` : ""}${state ? ` ${theme.fg("dim", `· ${state}`)}` : ""}${intent.length ? ` ${theme.fg("dim", `· ${intent.join(" · ")}`)}` : ""}`;
+	return `${indent}${workflowChecklistGlyph({ state: row.state, durationMs: row.durationMs, toolCount: row.toolUses, thinking: row.thinking }, theme, frame)} ${theme.bold(stripGlyphSentinel(row.key))}${owner ? ` ${theme.fg("dim", `· ${stripGlyphSentinel(owner)}`)}` : ""}${state ? ` ${theme.fg("dim", `· ${state}`)}` : ""}${intent.length ? ` ${theme.fg("dim", `· ${stripGlyphSentinel(intent.join(" · "))}`)}` : ""}`;
 }
 
 function compactWorkflowShortId(job: AsyncJobState): string {
-	return job.asyncId.slice(0, 8);
+	return stripGlyphSentinel(job.asyncId.slice(0, 8));
 }
 
 function compactWorkflowDisplayLabel(job: AsyncJobState): string {
@@ -1657,8 +1672,8 @@ function compactWorkflowWidgetBodyLines(job: AsyncJobState, theme: Theme, frame:
 
 function widgetStepActivity(step: NonNullable<AsyncJobState["steps"]>[number], snapshotNow?: number): string {
 	const facts: string[] = [];
-	if (step.currentTool && step.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${step.currentTool} ${formatDuration(Math.max(0, snapshotNow - step.currentToolStartedAt))}`);
-	else if (step.currentTool) facts.push(step.currentTool);
+	if (step.currentTool && step.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${stripGlyphSentinel(step.currentTool)} ${formatDuration(Math.max(0, snapshotNow - step.currentToolStartedAt))}`);
+	else if (step.currentTool) facts.push(stripGlyphSentinel(step.currentTool));
 	if (step.currentPath) facts.push(shortenPath(step.currentPath));
 	if (step.turnCount !== undefined) facts.push(`${step.turnCount} turns`);
 	if (step.toolCount !== undefined) facts.push(`${step.toolCount} tools`);
@@ -1670,14 +1685,14 @@ function widgetStepActivity(step: NonNullable<AsyncJobState["steps"]>[number], s
 }
 
 
-function widgetChainDetails(job: AsyncJobState, theme: Theme, expanded = false, width = getTermWidth(), frame?: number, fullTask = false): string[] {
+function widgetChainDetails(job: AsyncJobState, theme: Theme, expanded = false, width = getTermWidth(), frame?: number, fullTask = false, now?: number): string[] {
 	if (!job.steps?.length) return [];
 	const total = job.chainStepCount ?? job.steps.length;
 	const lines: string[] = [];
 	for (const span of buildAsyncChainStepSpans(total, job.steps.length, job.parallelGroups)) {
 		const steps = job.steps.slice(span.start, span.start + span.count);
 		if (span.isParallel) {
-			lines.push(...parallelWidgetGroupDetails(job, theme, { steps, total: span.count, stepIndex: span.stepIndex, chainTotal: total }, expanded, width, frame, false, fullTask));
+			lines.push(...parallelWidgetGroupDetails(job, theme, { steps, total: span.count, stepIndex: span.stepIndex, chainTotal: total }, expanded, width, frame, false, fullTask, now));
 			continue;
 		}
 		const step = steps[0];
@@ -1685,7 +1700,7 @@ function widgetChainDetails(job: AsyncJobState, theme: Theme, expanded = false, 
 			lines.push(`  ${theme.fg("dim", `◦ Step ${span.stepIndex + 1}/${total}: pending`)}`);
 			continue;
 		}
-		lines.push(...foregroundStyleWidgetStepLines(job, theme, step, "Step", span.stepIndex + 1, total, expanded, width, frame, { fullTask }));
+		lines.push(...foregroundStyleWidgetStepLines(job, theme, step, "Step", span.stepIndex + 1, total, expanded, width, frame, { fullTask, now }));
 	}
 	return lines;
 }
@@ -1709,13 +1724,13 @@ function widgetParallelAgentDetails(job: AsyncJobState, theme: Theme, expanded =
 		const itemTitle = job.mode === "parallel" || job.activeParallelGroup ? "Agent" : "Step";
 		const modelDisplay = modelThinkingBadge(theme, step.model, step.thinking);
 		const label = compactTaskText(step.description, step.label);
-		const display = step.sessionName?.trim() || (label ? `${label} (${step.agent})` : step.agent);
+		const display = stripGlyphSentinel(step.sessionName?.trim() || (label ? `${label} (${step.agent})` : step.agent));
 		const thinking = childThinkingLevel(step);
 		lines.push(`  ${theme.fg("dim", `${marker} ${widgetStepGlyph(step.status, theme, widgetStepRunningSeed(step, index), frame, thinking)} ${itemTitle} ${index + 1}/${total}: ${display} · ${widgetStepStatus(step.status, theme, thinking)}${modelDisplay}${activity ? ` · ${activity}` : ""}`)}`);
 		lines.push(...taskLines(step, "    "));
 		const lane = projectAsyncLane(job, step);
 		if (lane) lines.push(...formatLaneProjectionLines(lane, theme, "    "));
-		for (const nestedLine of formatNestedWidgetLines(step.children, theme, width, expanded, job.updatedAt, expanded ? 8 : 6)) lines.push(`    ${nestedLine}`);
+		for (const nestedLine of formatNestedWidgetLines(step.children, theme, width, expanded, job.updatedAt, expanded ? 8 : 6, frame)) lines.push(`    ${nestedLine}`);
 	}
 	return lines;
 }
@@ -1895,6 +1910,7 @@ function parallelWidgetGroupDetails(
 	frame: number | undefined,
 	prioritizeActive: boolean,
 	fullTask = false,
+	now?: number,
 ): string[] {
 	const lines = [parallelWidgetGroupHeader(group, theme, frame)];
 	const rows = parallelWidgetStepRows(group.steps, group.total, prioritizeActive);
@@ -1907,6 +1923,7 @@ function parallelWidgetGroupDetails(
 			rowMarker: marker,
 			includeCurrentPath: true,
 			fullTask,
+			now,
 		}));
 	}
 	for (let index = rows.length; index < group.total; index++) {
@@ -2240,24 +2257,20 @@ function widgetOutputPath(job: AsyncJobState, step: NonNullable<AsyncJobState["s
 }
 
 function nestedRunName(run: NestedRunSummary): string {
-	if (run.sessionName?.trim()) return run.sessionName.trim();
-	if (run.agent) return run.agent;
+	if (run.sessionName?.trim()) return stripGlyphSentinel(run.sessionName.trim());
+	if (run.agent) return stripGlyphSentinel(run.agent);
 	if (run.agents?.length) return formatWidgetAgents(run.agents);
-	return run.id;
+	return stripGlyphSentinel(run.id);
 }
 
-function nestedStatusGlyph(state: NestedRunSummary["state"] | NestedStepSummary["status"], theme: Theme, seed?: number, thinking?: ThinkingLevel): string {
-	if (state === "running") return runningTone(theme, thinking)(runningGlyph(seed));
+function nestedStatusGlyph(state: NestedRunSummary["state"] | NestedStepSummary["status"], theme: Theme, frame?: number, thinking?: ThinkingLevel): string {
+	if (state === "running") return runningTone(theme, thinking)(runningGlyph(frame));
 	if (state === "complete" || state === "completed") return theme.fg("success", "✓");
 	if (state === "failed") return theme.fg("error", "✗");
 	if (state === "partial") return theme.fg("warning", "■");
 	if (state === "paused") return theme.fg("warning", "■");
 	if (state === "stopped") return theme.fg("warning", "■");
 	return theme.fg("muted", "◦");
-}
-
-function nestedRunSeed(run: NestedRunSummary): number | undefined {
-	return runningSeed(run.lastUpdate, run.lastActivityAt, run.currentStep, run.toolCount, run.turnCount, run.totalTokens?.total, run.currentToolStartedAt);
 }
 
 function formatClockTime(ms: number | undefined): string | undefined {
@@ -2285,8 +2298,8 @@ function nestedTimestampPrefix(timestamp: string | undefined): string {
 
 function nestedActivity(input: Pick<NestedRunSummary | NestedStepSummary, "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount">, state: NestedRunSummary["state"] | NestedStepSummary["status"], snapshotNow?: number): string {
 	const facts: string[] = [];
-	if (input.currentTool && input.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${input.currentTool} ${formatDuration(Math.max(0, snapshotNow - input.currentToolStartedAt))}`);
-	else if (input.currentTool) facts.push(input.currentTool);
+	if (input.currentTool && input.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${stripGlyphSentinel(input.currentTool)} ${formatDuration(Math.max(0, snapshotNow - input.currentToolStartedAt))}`);
+	else if (input.currentTool) facts.push(stripGlyphSentinel(input.currentTool));
 	if (input.currentPath) facts.push(shortenPath(input.currentPath));
 	if (input.turnCount !== undefined) facts.push(`${input.turnCount} turns`);
 	if (input.toolCount !== undefined) facts.push(`${input.toolCount} tools`);
@@ -2303,7 +2316,7 @@ function nestedActivity(input: Pick<NestedRunSummary | NestedStepSummary, "activ
 	return "Done";
 }
 
-function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme: Theme, width: number, expanded: boolean, snapshotNow?: number, lineBudget = expanded ? 12 : 1): string[] {
+function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme: Theme, width: number, expanded: boolean, snapshotNow?: number, lineBudget = expanded ? 12 : 1, frame?: number): string[] {
 	if (!children?.length || lineBudget <= 0) return [];
 	if (!expanded) {
 		type CollapsedRow = { text: string; prefix: string };
@@ -2322,11 +2335,11 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 			const modelThinking = formatModelThinking(step.model, step.thinking);
 			const activity = nestedActivity(step, state, snapshotNow ?? fallback);
 			const timestamp = "status" in step ? nestedStepTimestamp(step, fallback) : formatClockTime(nestedRunEventTime(step));
-			const error = step.error ? ` · ${step.error}` : "";
+			const error = step.error ? ` · ${stripGlyphSentinel(step.error)}` : "";
 			const name = "status" in step ? childDisplayName(step) : nestedRunName(step);
 			rows.push({
 				prefix,
-				text: `${nestedTimestampPrefix(timestamp)}${nestedStatusGlyph(state, theme, undefined, childThinkingLevel(step))} ${name} · ${state}${modelThinking ? ` · ${modelThinking}` : ""}${activity ? ` · ${activity}` : ""}${error}`,
+				text: `${nestedTimestampPrefix(timestamp)}${nestedStatusGlyph(state, theme, frame, childThinkingLevel(step))} ${name} · ${state}${modelThinking ? ` · ${modelThinking}` : ""}${activity ? ` · ${activity}` : ""}${error}`,
 			});
 		};
 		for (const child of children) {
@@ -2334,10 +2347,10 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 			if (steps.length > 0) {
 				const ownerModelThinking = formatModelThinking(child.model, child.thinking);
 				const ownerActivity = nestedActivity(child, child.state, snapshotNow ?? child.lastUpdate);
-				const ownerError = child.error ? ` · ${child.error}` : "";
+				const ownerError = child.error ? ` · ${stripGlyphSentinel(child.error)}` : "";
 				rows.push({
 					prefix: "↳ ",
-					text: `OWNER ${nestedStatusGlyph(child.state, theme, nestedRunSeed(child), childThinkingLevel(child))} ${nestedRunName(child)} · ${child.state}${ownerModelThinking ? ` · ${ownerModelThinking}` : ""}${ownerActivity ? ` · ${ownerActivity}` : ""}${ownerError}`,
+					text: `OWNER ${nestedStatusGlyph(child.state, theme, frame, childThinkingLevel(child))} ${nestedRunName(child)} · ${child.state}${ownerModelThinking ? ` · ${ownerModelThinking}` : ""}${ownerActivity ? ` · ${ownerActivity}` : ""}${ownerError}`,
 				});
 				for (const step of steps) appendLeaf(step, "↳ │  ", child.lastUpdate);
 			} else {
@@ -2374,9 +2387,9 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 				return;
 			}
 			const activity = nestedActivity(child, child.state, snapshotNow ?? child.lastUpdate);
-			const error = child.error ? ` · ${child.error}` : "";
+			const error = child.error ? ` · ${stripGlyphSentinel(child.error)}` : "";
 			const modelThinking = formatModelThinking(child.model, child.thinking);
-			lines.push(theme.fg("dim", `${prefix}↳ ${nestedTimestampPrefix(formatClockTime(nestedRunEventTime(child)))}${nestedStatusGlyph(child.state, theme, nestedRunSeed(child), childThinkingLevel(child))} ${nestedRunName(child)} · ${child.state}${modelThinking ? ` · ${modelThinking}` : ""} · ${activity}${error}`));
+			lines.push(theme.fg("dim", `${prefix}↳ ${nestedTimestampPrefix(formatClockTime(nestedRunEventTime(child)))}${nestedStatusGlyph(child.state, theme, frame, childThinkingLevel(child))} ${nestedRunName(child)} · ${child.state}${modelThinking ? ` · ${modelThinking}` : ""} · ${activity}${error}`));
 			if (depth === maxDepth) {
 				const aggregate = formatNestedAggregate([...(child.steps?.flatMap((step) => step.children ?? []) ?? []), ...(child.children ?? [])]);
 				if (aggregate && lines.length < lineBudget) lines.push(theme.fg("dim", `${prefix}  ↳ ${aggregate}`));
@@ -2385,7 +2398,7 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 			for (const step of child.steps ?? []) {
 				if (lines.length >= lineBudget) return;
 				const modelThinking = formatModelThinking(step.model, step.thinking);
-				lines.push(theme.fg("dim", `${prefix}  ↳ ${nestedTimestampPrefix(nestedStepTimestamp(step, child.lastUpdate))}${nestedStatusGlyph(step.status, theme, undefined, childThinkingLevel(step))} ${childDisplayName(step)} · ${step.status}${modelThinking ? ` · ${modelThinking}` : ""} · ${nestedActivity(step, step.status, snapshotNow ?? child.lastUpdate)}`));
+				lines.push(theme.fg("dim", `${prefix}  ↳ ${nestedTimestampPrefix(nestedStepTimestamp(step, child.lastUpdate))}${nestedStatusGlyph(step.status, theme, frame, childThinkingLevel(step))} ${childDisplayName(step)} · ${step.status}${modelThinking ? ` · ${modelThinking}` : ""} · ${nestedActivity(step, step.status, snapshotNow ?? child.lastUpdate)}`));
 				append(step.children, depth + 1, `${prefix}    `);
 			}
 			append(child.children, depth + 1, `${prefix}  `);
@@ -2405,8 +2418,9 @@ function foregroundStyleWidgetStepLines(
 	expanded: boolean,
 	width: number,
 	frame?: number,
-	/** `fullTask`: the widget has exactly one running child, so an expanded row may spend lines on its whole task. */
-	options?: { rowLabel?: string; rowIndent?: string; detailIndent?: string; rowMarker?: string; includeCurrentPath?: boolean; fullTask?: boolean },
+	/** `fullTask`: the widget has exactly one running child, so an expanded row may spend lines on its whole task.
+	 *  `now`: render-pass timestamp used to keep progress ages aligned with the cached second bucket. */
+	options?: { rowLabel?: string; rowIndent?: string; detailIndent?: string; rowMarker?: string; includeCurrentPath?: boolean; fullTask?: boolean; now?: number },
 ): string[] {
 	const rowIndent = options?.rowIndent ?? "  ";
 	const detailIndent = options?.detailIndent ?? "    ";
@@ -2430,7 +2444,7 @@ function foregroundStyleWidgetStepLines(
 	const task = fullTask ? undefined : collapseDetails ? stepTaskSummary(step, displayName) : compactTaskText(step.description, step.label);
 	for (const line of fullTask ?? []) lines.push(`${detailIndent}${theme.fg("dim", line)}`);
 	if (task) lines.push(`${detailIndent}${theme.fg("dim", `task: ${task}`)}`);
-	const progressRow = step.status === "running" ? reportedProgressRow(step, theme, detailIndent, width - 4) : undefined;
+	const progressRow = step.status === "running" ? reportedProgressRow(step, theme, detailIndent, width - 4, options?.now) : undefined;
 	if (progressRow) lines.push(progressRow);
 	const activity = widgetStepActivityLine(step, width, expanded, job.updatedAt);
 	const currentPath = options?.includeCurrentPath && step.currentPath ? shortenPath(step.currentPath) : undefined;
@@ -2438,7 +2452,7 @@ function foregroundStyleWidgetStepLines(
 		? `${activity} · ${currentPath}`
 		: activity ?? currentPath;
 	if (activityWithPath) lines.push(`${detailIndent}${theme.fg("dim", `⎿  ${activityWithPath}`)}`);
-	for (const nestedLine of formatNestedWidgetLines(step.children, theme, width, expanded, job.updatedAt, expanded ? 12 : 6)) {
+	for (const nestedLine of formatNestedWidgetLines(step.children, theme, width, expanded, job.updatedAt, expanded ? 12 : 6, frame)) {
 		lines.push(`${detailIndent}${nestedLine}`);
 	}
 	const error = step.error?.trim() || step.execution?.error?.trim();
@@ -2453,7 +2467,7 @@ function foregroundStyleWidgetStepLines(
 			for (const tool of step.recentTools?.slice(-3) ?? []) {
 				const maxArgsLen = Math.max(40, width - 30);
 				const argsPreview = renderToolArgsPreview(tool.args, maxArgsLen, expanded);
-				lines.push(`${detailIndent}  ${theme.fg("dim", `${tool.tool}${argsPreview ? `: ${argsPreview}` : ""}`)}`);
+				lines.push(`${detailIndent}  ${theme.fg("dim", `${stripGlyphSentinel(tool.tool)}${argsPreview ? `: ${argsPreview}` : ""}`)}`);
 			}
 			for (const line of compactRecentOutputLines(step.recentOutput)) {
 				lines.push(`${detailIndent}  ${theme.fg("dim", line)}`);
@@ -2473,7 +2487,7 @@ function hostStepWidgetLines(job: AsyncJobState, theme: Theme, indent: string): 
 			: state === "pass" ? theme.fg("success", "✓")
 			: state === "fail" || state === "error" ? theme.fg("error", "✗")
 			: theme.fg("warning", "■");
-		const details = [
+		const details = stripGlyphSentinel([
 			row.provider ? `provider:${row.provider}` : undefined,
 			row.role ? `role:${row.role}` : undefined,
 			row.target,
@@ -2481,8 +2495,8 @@ function hostStepWidgetLines(job: AsyncJobState, theme: Theme, indent: string): 
 			row.reasonCode ? `reason:${row.reasonCode}` : undefined,
 			row.freshness?.stale ? "stale" : row.freshness?.observedRef ? `ref:${row.freshness.observedRef}` : undefined,
 			row.reportPath ? `out:${hostStepReportName(row.reportPath)}` : undefined,
-		].filter(Boolean).join(" · ");
-		return `${indent}${glyph} ${row.kind}: ${row.name} · ${state}${details ? ` · ${details}` : ""}`;
+		].filter(Boolean).join(" · "));
+		return `${indent}${glyph} ${stripGlyphSentinel(`${row.kind}: ${row.name}`)} · ${state}${details ? ` · ${details}` : ""}`;
 	});
 	if (rows.length > visible.length) lines.push(`${indent}${theme.fg("dim", `… +${rows.length - visible.length} host steps hidden`)}`);
 	return lines;
@@ -2502,17 +2516,17 @@ function foregroundStyleWidgetDetails(job: AsyncJobState, theme: Theme, expanded
 			...(lane ? formatLaneProjectionLines(lane, theme, "  ") : []),
 			...hostStepWidgetLines(job, theme, "  "),
 			`  ${theme.fg("dim", `⎿  ${widgetActivity(job)}`)}`,
-			...formatNestedWidgetLines(job.nestedChildren, theme, width, expanded, job.updatedAt, expanded ? 12 : 6).map((line) => `  ${line}`),
+			...formatNestedWidgetLines(job.nestedChildren, theme, width, expanded, job.updatedAt, expanded ? 12 : 6, frame).map((line) => `  ${line}`),
 		];
 	}
-	if (job.mode === "chain" && !job.activeParallelGroup && job.parallelGroups?.length) return widgetChainDetails(job, theme, expanded, width, frame, fullTask);
+	if (job.mode === "chain" && !job.activeParallelGroup && job.parallelGroups?.length) return widgetChainDetails(job, theme, expanded, width, frame, fullTask, projection.now);
 	const lines: string[] = [
 		...(expanded ? workflowPreflightLines(job) : []),
 		...workflowChecklistWidgetLines(checklist, theme, "  ", expanded, frame, { includeItemErrors: !expanded, liveWidget: true }),
 	];
 	const group = activeParallelWidgetGroup(job);
 	if (group) {
-		lines.push(...parallelWidgetGroupDetails(job, theme, group, expanded, width, frame, Boolean(job.activeParallelGroup), fullTask));
+		lines.push(...parallelWidgetGroupDetails(job, theme, group, expanded, width, frame, Boolean(job.activeParallelGroup), fullTask, projection.now));
 	} else {
 		const { stageProgress, plannedKeys } = projection;
 		const total = job.mode === "chain"
@@ -2528,13 +2542,13 @@ function foregroundStyleWidgetDetails(job: AsyncJobState, theme: Theme, expanded
 			const itemTitle = isPlannedStage ? "Stage" : "Step";
 			const displayIndex = isPlannedStage ? (step.index ?? index) + 1 : plannedKeys ? ++extraStepIndex : index + 1;
 			const displayTotal = isPlannedStage ? stageTotal : extraStepCount;
-			lines.push(...foregroundStyleWidgetStepLines(job, theme, step, itemTitle, displayIndex, displayTotal, expanded, width, frame, { fullTask }));
+			lines.push(...foregroundStyleWidgetStepLines(job, theme, step, itemTitle, displayIndex, displayTotal, expanded, width, frame, { fullTask, now: projection.now }));
 		}
 	}
 	lines.push(...hostStepWidgetLines(job, theme, "  "));
 	const attached = new Set(steps.flatMap((step) => step.children?.map((child) => child.id) ?? []));
 	const unattached = job.nestedChildren?.filter((child) => !attached.has(child.id)) ?? [];
-	for (const nestedLine of formatNestedWidgetLines(unattached, theme, width, expanded, job.updatedAt, expanded ? 12 : 6)) {
+	for (const nestedLine of formatNestedWidgetLines(unattached, theme, width, expanded, job.updatedAt, expanded ? 12 : 6, frame)) {
 		lines.push(`  ${nestedLine}`);
 	}
 	return lines;
@@ -2582,11 +2596,11 @@ function compactSingleWidgetLines(job: AsyncJobState, theme: Theme, width: numbe
 		const activitySuffix = activity ? ` ${theme.fg("dim", "·")} ${theme.fg("dim", activity)}` : "";
 		const marker = rowIndex === rows.length - 1 && rowIndex >= group.total - 1 ? "└─" : "├─";
 		lines.push(`    ${marker} ${widgetStepGlyph(step.status, theme, widgetStepRunningSeed(step, row.index), frame, thinking)} ${themeBold(theme, row.rowLabel)}${contextModeBadge(theme, step.context)} ${theme.fg("dim", "·")} ${status}${modelDisplay}${taskSuffix}${activitySuffix}${stepStats ? ` ${theme.fg("dim", "·")} ${stepStats}` : ""}`);
-		const progressRow = step.status === "running" ? reportedProgressRow(step, theme, "      ", width) : undefined;
+		const progressRow = step.status === "running" ? reportedProgressRow(step, theme, "      ", width, projection.now) : undefined;
 		if (progressRow) lines.push(progressRow);
 		const lane = projectAsyncLane(job, step);
 		if (lane) lines.push(...formatLaneProjectionLines(lane, theme, "      "));
-		for (const nestedLine of formatNestedWidgetLines(step.children, theme, width, false, job.updatedAt, 6)) lines.push(`      ${nestedLine}`);
+		for (const nestedLine of formatNestedWidgetLines(step.children, theme, width, false, job.updatedAt, 6, frame)) lines.push(`      ${nestedLine}`);
 	}
 	lines.push(...hostStepWidgetLines(job, theme, "  "));
 	if (job.steps.some((step) => step.status === "running")) lines.push(theme.fg("accent", `  ${liveDetailHintText()}`));
@@ -2937,6 +2951,49 @@ const asyncWidgetUpdates = new WeakMap<ExtensionContext["ui"], (jobs: AsyncJobSt
 const inlineWorkflowCoverage = new WeakMap<ExtensionContext["ui"], ReadonlyMap<string, string>>();
 const asyncWidgetInvalidations = new WeakMap<ExtensionContext["ui"], () => void>();
 
+// Per-UI state shared with the async-job tracker to drive spinner repaints without rebuilding the widget.
+// Tracks self-requested repaints separately from external Pi renders so the tracker does not coalesce with itself.
+interface AsyncWidgetBridge {
+	requestAnimationRender: () => void;
+	lastExternalRenderAt: number | undefined;
+	/** `"unknown"` after mount or structural invalidation until the next render pass. */
+	hasAnimatedGlyph: boolean | "unknown";
+	pendingSelfAnimationRender: boolean;
+}
+const asyncWidgetBridges = new WeakMap<ExtensionContext["ui"], AsyncWidgetBridge>();
+
+const asyncWidgetWakeups = new WeakMap<ExtensionContext["ui"], () => void>();
+
+/** Register a wakeup invoked on structural invalidation or when a paint newly exposes a running glyph. */
+export function registerAsyncWidgetAnimationWakeup(ui: ExtensionContext["ui"], callback: () => void): () => void {
+	asyncWidgetWakeups.set(ui, callback);
+	return () => {
+		if (asyncWidgetWakeups.get(ui) === callback) asyncWidgetWakeups.delete(ui);
+	};
+}
+
+function notifyAsyncWidgetAnimationWakeup(ui: ExtensionContext["ui"]): void {
+	asyncWidgetWakeups.get(ui)?.();
+}
+
+export function hasAsyncWidgetAnimationBridge(ui: ExtensionContext["ui"]): boolean {
+	return asyncWidgetBridges.has(ui);
+}
+
+export function requestAsyncWidgetAnimationRender(ui: ExtensionContext["ui"]): boolean {
+	const bridge = asyncWidgetBridges.get(ui);
+	if (!bridge) return false;
+	bridge.pendingSelfAnimationRender = true;
+	bridge.requestAnimationRender();
+	return true;
+}
+
+export function getAsyncWidgetRenderObservation(ui: ExtensionContext["ui"]): { lastExternalRenderAt: number | undefined; hasAnimatedGlyph: boolean | "unknown" } | undefined {
+	const bridge = asyncWidgetBridges.get(ui);
+	if (!bridge) return undefined;
+	return { lastExternalRenderAt: bridge.lastExternalRenderAt, hasAnimatedGlyph: bridge.hasAnimatedGlyph };
+}
+
 function inlineWorkflowDescendantShape(children: AsyncJobState["nestedChildren"]): unknown {
 	return children?.map((child) => [child.id, child.agent, inlineWorkflowDescendantShape(child.children)]);
 }
@@ -2977,6 +3034,8 @@ export function setInlineWorkflowCoverage(ui: ExtensionContext["ui"], coverage: 
 	if ((previous?.size ?? 0) === coverage.size && [...coverage].every(([id, key]) => previous?.get(id) === key)) return;
 	if (coverage.size) inlineWorkflowCoverage.set(ui, coverage);
 	else inlineWorkflowCoverage.delete(ui);
+	const bridge = asyncWidgetBridges.get(ui);
+	if (bridge) bridge.hasAnimatedGlyph = "unknown";
 	asyncWidgetInvalidations.get(ui)?.();
 }
 
@@ -3012,7 +3071,7 @@ function materializedWidgetChildLines(job: AsyncJobState, theme: Theme, width: n
 	for (const [index, child] of shown.entries()) {
 		const projection = projectionFor(child);
 		const last = index === children.length - 1;
-		const identity = child.workflowKey ?? child.asyncId;
+		const identity = stripGlyphSentinel(child.workflowKey ?? child.asyncId);
 		const stats = widgetStats(child, theme, projection, !expanded);
 		lines.push(`  ${last ? "└─" : "├─"} ${theme.bold(identity)} ${widgetStatusGlyph(child, theme, frame)} ${themeBold(theme, widgetJobName(child))}${contextModeBadge(theme, child.context)}${stats ? ` ${theme.fg("dim", "·")} ${stats}` : ""}`);
 		for (const detail of foregroundStyleWidgetDetails(child, theme, expanded, Math.max(0, width - 6), frame, projection, fullTask)) lines.push(`  ${last ? "  " : "│ "}${detail}`);
@@ -3022,28 +3081,76 @@ function materializedWidgetChildLines(job: AsyncJobState, theme: Theme, width: n
 	return lines;
 }
 
+// Wall-clock text (elapsed time, running durations, progress age) updates only while work is active;
+// when idle, the cached template stays valid across second boundaries.
+function hasLiveWidgetClock(jobs: readonly AsyncJobState[]): boolean {
+	for (const job of jobs) {
+		if (job.status === "running") return true;
+		if (job.steps?.some((step) => step.status === "running")) return true;
+		if (hasLiveNestedDescendants(job.nestedChildren)) return true;
+		if (job.steps?.some((step) => hasLiveNestedDescendants(step.children))) return true;
+	}
+	return false;
+}
+
 function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"], initiallyCollapsed = false, layout: AsyncWidgetLayout): (tui: { requestRender(): void }, theme: Theme) => Component {
 	return (tui, theme) => {
 		const container = new Container();
-		let cachedRenderWidth: number | undefined;
-		let cachedFrame: number | undefined;
-		let cachedExpanded: boolean | undefined;
+		// Incremented on structural or coverage invalidation; gates coverage, round, clock, and template caches.
+		let jobsRevision = 0;
+		// Callers invoke update() after mutating jobs and setInlineWorkflowCoverage swaps the map on change.
+		let cachedCoverageRevision: number | undefined;
+		let cachedCoverageMapRef: ReadonlyMap<string, string> | undefined;
+		let cachedCoverageKey = "[]";
+		let cachedCoveredSet = new Set<string>();
+		let roundRevision: number | undefined;
+		let liveClockRevision: number | undefined;
+		let cachedLiveClock = false;
+		let templateRevision: number | undefined;
+		let templateWidth: number | undefined;
+		let templateRows: number | undefined;
+		let templateExpanded: boolean | undefined;
+		let templateCollapsed: boolean | undefined;
+		// Match empty coverage ("[]") on first render so mounting does not reset the shared layout session.
+		let templateCoverageKey = "[]";
+		let templateSecondBucket: number | undefined;
+		let cachedTemplateLines: string[] | undefined;
+		let cachedHasAnimatedGlyph = false;
 		let cachedLines: string[] | undefined;
-		let cachedCoverage = "[]";
+		let materializedFrom: string[] | undefined;
+		let materializedGlyphIndex: number | undefined;
+		let glyphIndex = 0;
+		let lastGlyphAdvanceAt: number | undefined;
 		let collapsed = initiallyCollapsed;
-		const invalidate = (): void => {
+		const bridge: AsyncWidgetBridge = {
+			requestAnimationRender: () => tui.requestRender(),
+			lastExternalRenderAt: undefined,
+			hasAnimatedGlyph: "unknown",
+			pendingSelfAnimationRender: false,
+		};
+		asyncWidgetBridges.set(ui, bridge);
+		const markStructuralChange = (): void => {
+			jobsRevision++;
 			cachedLines = undefined;
+			cachedTemplateLines = undefined;
+			templateRevision = undefined;
+			// Structural changes can expose a previously hidden spinner; reset observation and wake the tracker.
+			bridge.hasAnimatedGlyph = "unknown";
+			notifyAsyncWidgetAnimationWakeup(ui);
+		};
+		const invalidate = (): void => {
+			markStructuralChange();
 			resetWidgetLayoutSession();
 			tui.requestRender();
 		};
 		const invalidateCoverage = (): void => {
-			cachedLines = undefined;
+			markStructuralChange();
 			tui.requestRender();
 		};
 		asyncWidgetInvalidations.set(ui, invalidateCoverage);
 		const update = (nextJobs: AsyncJobState[]): void => {
 			jobs = nextJobs;
-			cachedLines = undefined;
+			markStructuralChange();
 			tui.requestRender();
 		};
 		asyncWidgetUpdates.set(ui, update);
@@ -3059,52 +3166,142 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 			dispose(): void {
 				if (asyncWidgetUpdates.get(ui) === update) asyncWidgetUpdates.delete(ui);
 				if (asyncWidgetInvalidations.get(ui) === invalidateCoverage) asyncWidgetInvalidations.delete(ui);
+				if (asyncWidgetBridges.get(ui) === bridge) asyncWidgetBridges.delete(ui);
 			},
 		});
+		const computeCovered = (coverage: ReadonlyMap<string, string> | undefined): Set<string> => {
+			const covered = new Set<string>();
+			if (!coverage?.size) return covered;
+			const childrenByParent = new Map<string, AsyncJobState[]>();
+			for (const child of jobs) {
+				if (!child.parentWorkflowRunId) continue;
+				const children = childrenByParent.get(child.parentWorkflowRunId) ?? [];
+				children.push(child);
+				childrenByParent.set(child.parentWorkflowRunId, children);
+			}
+			for (const job of jobs) {
+				const snapshot = coverage.get(job.asyncId);
+				if (snapshot === undefined) continue;
+				const children = childrenByParent.get(job.asyncId) ?? [];
+				if (!children.some((child) => childrenByParent.has(child.asyncId))
+					&& snapshot === inlineWorkflowRenderKey(job, children)) covered.add(job.asyncId);
+			}
+			return covered;
+		};
+		// Step +1 across jittered ~80 ms ticks (64..159 ms), hold across <64 ms sub-frame repaints,
+		// and jump by elapsed frames after longer stalls or clock resets.
+		const advanceGlyph = (now: number): void => {
+			const wrap = (value: number): number => ((value % RUNNING_FRAMES.length) + RUNNING_FRAMES.length) % RUNNING_FRAMES.length;
+			if (lastGlyphAdvanceAt === undefined) {
+				glyphIndex = wrap(Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS));
+				lastGlyphAdvanceAt = now;
+				return;
+			}
+			const elapsed = now - lastGlyphAdvanceAt;
+			if (elapsed < 0) {
+				glyphIndex = wrap(Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS));
+				lastGlyphAdvanceAt = now;
+			} else if (elapsed < 64) {
+				// Hold current frame across sub-frame repaints.
+			} else if (elapsed < WIDGET_ANIMATION_INTERVAL_MS * 2) {
+				glyphIndex = wrap(glyphIndex + 1);
+				lastGlyphAdvanceAt = now;
+			} else {
+				glyphIndex = wrap(glyphIndex + Math.floor(elapsed / WIDGET_ANIMATION_INTERVAL_MS));
+				lastGlyphAdvanceAt = now;
+			}
+		};
 		container.render = (renderWidth: number): string[] => {
 			const now = Date.now();
-			const frame = Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS);
-			trackSubagentsRound(ui, jobs, now);
+			// Round state changes only when job statuses change.
+			if (roundRevision !== jobsRevision) {
+				trackSubagentsRound(ui, jobs, now);
+				roundRevision = jobsRevision;
+			}
 			const expanded = ui.getToolsExpanded?.() ?? false;
-			const coverage = inlineWorkflowCoverage.get(ui);
-			const covered = new Set<string>();
-			if (coverage?.size) {
-				const childrenByParent = new Map<string, AsyncJobState[]>();
-				for (const child of jobs) {
-					if (!child.parentWorkflowRunId) continue;
-					const children = childrenByParent.get(child.parentWorkflowRunId) ?? [];
-					children.push(child);
-					childrenByParent.set(child.parentWorkflowRunId, children);
+
+			const coverageMapRef = inlineWorkflowCoverage.get(ui);
+			if (cachedCoverageRevision !== jobsRevision || cachedCoverageMapRef !== coverageMapRef) {
+				cachedCoveredSet = computeCovered(coverageMapRef);
+				cachedCoverageKey = JSON.stringify([...cachedCoveredSet]);
+				cachedCoverageRevision = jobsRevision;
+				cachedCoverageMapRef = coverageMapRef;
+			}
+			const covered = cachedCoveredSet;
+			const coverageKey = cachedCoverageKey;
+
+			if (liveClockRevision !== jobsRevision) {
+				cachedLiveClock = hasLiveWidgetClock(jobs);
+				liveClockRevision = jobsRevision;
+			}
+			const secondBucket = cachedLiveClock ? Math.floor(now / 1000) : -1;
+
+			// Rebuild the layout template only when jobs, dimensions, modes, coverage, or the live second change.
+			// `fitAdaptiveWidgetLines` budgets rows from `currentTerminalRows()`, so height-only resizes invalidate too.
+			const terminalRows = currentTerminalRows();
+			const templateValid = cachedTemplateLines !== undefined
+				&& templateRevision === jobsRevision
+				&& templateWidth === renderWidth
+				&& templateRows === terminalRows
+				&& templateExpanded === expanded
+				&& templateCollapsed === collapsed
+				&& templateCoverageKey === coverageKey
+				&& templateSecondBucket === secondBucket;
+			if (!templateValid) {
+				if (templateCoverageKey !== coverageKey) resetWidgetLayoutSession();
+				const width = Math.max(0, renderWidth - 2);
+				const { roots, projectionFor } = widgetJobTree(jobs, now);
+				for (const job of roots) projectionFor(job).inlineFleetCovered = covered.has(job.asyncId);
+				const buildLines = (): string[] => expanded
+					? buildWidgetLinesWithProjection(roots, theme, width, true, 0, projectionFor)
+					: roots.length === 1 && !projectionFor(roots[0]!).children?.length
+						? compactSingleWidgetLines(roots[0]!, theme, width, 0, projectionFor(roots[0]!))
+						: buildWidgetLinesWithProjection(roots, theme, width, false, 0, projectionFor);
+				const elapsedSuffix = roundElapsedSuffix(ui, now);
+				let built: string[];
+				try {
+					activeTemplateGlyph = RUNNING_GLYPH_SENTINEL;
+					built = (collapsed
+						? buildSingleLineWidgetLines(jobs, theme, width, 0, elapsedSuffix)
+						: fitAdaptiveWidgetLines(roots, buildLines, theme, width, expanded, 0, projectionFor, layout, elapsedSuffix)
+					).map((line) => paddedWidgetLine(line, renderWidth));
+				} finally {
+					activeTemplateGlyph = undefined;
 				}
-				for (const job of jobs) {
-					const snapshot = coverage.get(job.asyncId);
-					if (snapshot === undefined) continue;
-					const children = childrenByParent.get(job.asyncId) ?? [];
-					if (!children.some((child) => childrenByParent.has(child.asyncId))
-						&& snapshot === inlineWorkflowRenderKey(job, children)) covered.add(job.asyncId);
+				cachedTemplateLines = built;
+				cachedHasAnimatedGlyph = built.some((line) => line.includes(RUNNING_GLYPH_SENTINEL));
+				templateRevision = jobsRevision;
+				templateWidth = renderWidth;
+				templateRows = terminalRows;
+				templateExpanded = expanded;
+				templateCollapsed = collapsed;
+				templateCoverageKey = coverageKey;
+				templateSecondBucket = secondBucket;
+				cachedLines = undefined;
+			}
+
+			if (!cachedHasAnimatedGlyph) {
+				cachedLines = cachedTemplateLines;
+			} else {
+				advanceGlyph(now);
+				if (cachedLines === undefined || materializedFrom !== cachedTemplateLines || materializedGlyphIndex !== glyphIndex) {
+					const glyph = RUNNING_FRAMES[glyphIndex]!;
+					cachedLines = cachedTemplateLines!.map((line) =>
+						line.includes(RUNNING_GLYPH_SENTINEL) ? line.replaceAll(RUNNING_GLYPH_SENTINEL, glyph) : line,
+					);
+					materializedFrom = cachedTemplateLines;
+					materializedGlyphIndex = glyphIndex;
 				}
 			}
-			const coverageKey = JSON.stringify([...covered]);
-			if (cachedLines && cachedRenderWidth === renderWidth && cachedFrame === frame && cachedExpanded === expanded && cachedCoverage === coverageKey) return cachedLines;
-			if (cachedCoverage !== coverageKey) resetWidgetLayoutSession();
-			cachedCoverage = coverageKey;
-			const width = Math.max(0, renderWidth - 2);
-			const { roots, projectionFor } = widgetJobTree(jobs, now);
-			for (const job of roots) projectionFor(job).inlineFleetCovered = covered.has(job.asyncId);
-			const buildLines = (): string[] => expanded
-				? buildWidgetLinesWithProjection(roots, theme, width, true, frame, projectionFor)
-				: roots.length === 1 && !projectionFor(roots[0]!).children?.length
-					? compactSingleWidgetLines(roots[0]!, theme, width, frame, projectionFor(roots[0]!))
-					: buildWidgetLinesWithProjection(roots, theme, width, false, frame, projectionFor);
-			cachedRenderWidth = renderWidth;
-			cachedFrame = frame;
-			cachedExpanded = expanded;
-			const elapsedSuffix = roundElapsedSuffix(ui, now);
-			cachedLines = (collapsed
-				? buildSingleLineWidgetLines(jobs, theme, width, frame, elapsedSuffix)
-				: fitAdaptiveWidgetLines(roots, buildLines, theme, width, expanded, frame, projectionFor, layout, elapsedSuffix)
-			).map((line) => paddedWidgetLine(line, renderWidth));
-			return cachedLines;
+
+			// Only external Pi renders update lastExternalRenderAt; self-triggered animation repaints do not.
+			const wasSelfRender = bridge.pendingSelfAnimationRender;
+			bridge.pendingSelfAnimationRender = false;
+			if (!wasSelfRender) bridge.lastExternalRenderAt = now;
+			const becameAnimated = cachedHasAnimatedGlyph && bridge.hasAnimatedGlyph === false;
+			bridge.hasAnimatedGlyph = cachedHasAnimatedGlyph;
+			if (becameAnimated) notifyAsyncWidgetAnimationWakeup(ui);
+			return cachedLines!;
 		};
 		return component;
 	};
@@ -3237,6 +3434,8 @@ export function renderWidget(ctx: ExtensionContext, jobs: AsyncJobState[], initi
 	if (jobs.length === 0) {
 		resetWidgetLayoutSession();
 		asyncWidgetUpdates.delete(ctx.ui);
+		asyncWidgetInvalidations.delete(ctx.ui);
+		asyncWidgetBridges.delete(ctx.ui);
 		if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
 		return;
 	}
