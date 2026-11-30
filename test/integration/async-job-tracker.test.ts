@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { afterEach, describe, it, type TestContext } from "node:test";
 import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
 import { getArtifactsDir } from "../../src/shared/artifacts.ts";
-import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, WIDGET_KEY, type ControlEvent } from "../../src/shared/types.ts";
+import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, SUBAGENT_JOBS_CHANGED_EVENT, WIDGET_KEY, type ControlEvent } from "../../src/shared/types.ts";
 import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import { EXTERNAL_JOB_BRIDGE_REQUEST_DIR } from "../../src/runs/shared/external-job-bridge.ts";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolveSupervisorChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
@@ -1463,6 +1463,49 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			assert.deepEqual(job?.steps?.[0]?.recentTools?.map((tool: { tool: string; args: string }) => ({ tool: tool.tool, args: tool.args })), [{ tool: "grep", args: "async widget" }]);
 			assert.deepEqual(job?.steps?.[0]?.recentOutput, ["reviewer line"]);
 		} finally {
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("drops a pending debounced widget rerender once a direct rerender paints the same state", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-async-job-tracker-debounce-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-debounce");
+			fs.mkdirSync(runDir, { recursive: true });
+			const writeStatus = (lastUpdate: number, toolCount?: number) => fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-debounce", mode: "single", state: "running", startedAt: 1000, lastUpdate,
+				...(toolCount !== undefined ? { toolCount } : {}),
+				steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+			}), "utf-8");
+			writeStatus(1000);
+			const watchCallbacks: Array<() => void> = [];
+			const watch: typeof fs.watch = ((watchPath: fs.PathLike, listener: fs.WatchListener<string>) => {
+				if (String(watchPath) === runDir) watchCallbacks.push(() => listener("change", "status.json"));
+				return { close() {}, on() { return this; }, unref() {} } as unknown as fs.FSWatcher;
+			}) as typeof fs.watch;
+			const ui = createUiContext();
+			const state = createState();
+			tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, { pollIntervalMs: 1_000_000, watch });
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-debounce", asyncDir: runDir, agent: "worker" });
+			t.mock.timers.tick(200);
+			assert.ok(watchCallbacks.length > 0, "the run directory should be watched");
+
+			writeStatus(2000, 1);
+			for (const callback of [...watchCallbacks]) callback();
+			// Advance one 25 ms `EVENT_REFRESH_DEBOUNCE_MS` step so `refreshJob` runs and arms `widgetRerenderTimer`.
+			t.mock.timers.tick(25);
+			assert.equal(state.asyncJobs.get("run-debounce")?.toolCount, 1, "the debounced job refresh loads the change");
+			const widgetsBeforeDirect = ui.widgets.length;
+			tracker.refreshWidget(ui.ctx as never);
+			assert.equal(ui.widgets.length, widgetsBeforeDirect + 1, "the direct rerender paints the changed state");
+
+			t.mock.timers.tick(200);
+			assert.equal(ui.widgets.length, widgetsBeforeDirect + 1, "the superseded debounced rerender must not rebuild the same state again");
+		} finally {
+			tracker?.dispose();
 			removeTempDir(asyncRoot);
 		}
 	});
@@ -2930,6 +2973,55 @@ describe("async job tracker mounted-widget animation", { skip: !available ? "pi 
 			const requestsAfterDismiss = ui.requestTimes.length;
 			tickBy(t.mock.timers, 320);
 			assert.equal(ui.requestTimes.length, requestsAfterDismiss, "dismissing the last run must stop the animation timer, not leak a running id");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("tears down a headless dismissal without repainting, leaving no watcher or running id", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-headless-dismiss-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-headless-dismiss");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+				runId: "run-headless-dismiss", mode: "workflow", state: "running", startedAt: 1000, lastUpdate: 1000,
+				steps: [{ workflowKey: "lane-a", agent: "worker", status: "running" }],
+			}), "utf-8");
+			const openWatchers = new Set<object>();
+			// Track only the run directory's watchers; `rootWatcher` stays open across individual job dismissals.
+			const watch: typeof fs.watch = ((watchPath: fs.PathLike) => {
+				const watcher = { close() { openWatchers.delete(watcher); }, on() { return this; }, unref() {} };
+				if (String(watchPath).includes("run-headless-dismiss")) openWatchers.add(watcher);
+				return watcher as unknown as fs.FSWatcher;
+			}) as typeof fs.watch;
+			const ui = createMountingUiContext(5);
+			const state = createState();
+			const recorder = createEventRecorder();
+			let jobsChanged = 0;
+			tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 1_000_000, watch, onJobsChanged: () => { jobsChanged += 1; } });
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "run-headless-dismiss", asyncDir: runDir, mode: "workflow", agents: ["worker"] });
+			tickBy(t.mock.timers, 60);
+			assert.ok(openWatchers.size > 0, "a running job should hold a status watcher before dismissal");
+
+			const mountsBefore = ui.mounts;
+			const requestsBefore = ui.tuiRenderRequests;
+			const jobsChangedBefore = jobsChanged;
+			const eventsBefore = recorder.events.filter((event) => event.channel === SUBAGENT_JOBS_CHANGED_EVENT).length;
+			const noRepaint = () => { throw new Error("headless dismiss must not repaint the widget"); };
+			const headlessCtx = { hasUI: false, ui: { setWidget: noRepaint, requestRender: noRepaint, getToolsExpanded: noRepaint } };
+			tracker.dismissJob(["run-headless-dismiss"], headlessCtx as never);
+
+			assert.equal(state.asyncJobs.size, 0, "headless dismiss removes the job from the live set");
+			assert.equal(openWatchers.size, 0, "headless dismiss closes the job's watchers");
+			assert.equal(ui.mounts, mountsBefore, "headless dismiss does not remount the widget");
+			assert.equal(jobsChanged, jobsChangedBefore + 1, "headless dismiss still notifies job-change listeners");
+			assert.equal(recorder.events.filter((event) => event.channel === SUBAGENT_JOBS_CHANGED_EVENT).length, eventsBefore + 1, "headless dismiss still emits the jobs-changed event");
+			tickBy(t.mock.timers, 320);
+			assert.equal(ui.tuiRenderRequests, requestsBefore, "a released running id leaves no animation timer to repaint the widget");
 		} finally {
 			tracker?.dispose();
 			removeTempDir(asyncRoot);

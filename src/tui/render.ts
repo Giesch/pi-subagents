@@ -3666,6 +3666,7 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 		let cachedLiveClock = false;
 		let templateRevision: number | undefined;
 		let templateWidth: number | undefined;
+		let templateRows: number | undefined;
 		let templateExpanded: boolean | undefined;
 		let templateCollapsed: boolean | undefined;
 		// Match empty coverage ("[]") on first render so mounting does not reset the shared layout session.
@@ -3797,9 +3798,12 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 			const secondBucket = cachedLiveClock ? Math.floor(now / 1000) : -1;
 
 			// Rebuild the layout template only when jobs, dimensions, modes, coverage, or the live second change.
+			// `fitAdaptiveWidgetLines` budgets rows from `currentTerminalRows()`, so height-only resizes invalidate too.
+			const terminalRows = currentTerminalRows();
 			const templateValid = cachedTemplateLines !== undefined
 				&& templateRevision === jobsRevision
 				&& templateWidth === renderWidth
+				&& templateRows === terminalRows
 				&& templateExpanded === expanded
 				&& templateCollapsed === collapsed
 				&& templateCoverageKey === coverageKey
@@ -3831,6 +3835,7 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 				cachedHasAnimatedGlyph = built.some((line) => line.includes(RUNNING_GLYPH_SENTINEL));
 				templateRevision = jobsRevision;
 				templateWidth = renderWidth;
+				templateRows = terminalRows;
 				templateExpanded = expanded;
 				templateCollapsed = collapsed;
 				templateCoverageKey = coverageKey;
