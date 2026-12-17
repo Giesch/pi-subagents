@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import fsDefault from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { TuiMainScreen } from "@earendil-works/pi-tui";
 import * as path from "node:path";
 import { afterEach, describe, it, type TestContext } from "node:test";
 import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -3044,24 +3045,169 @@ describe("async job tracker mounted-widget animation", { skip: !available ? "pi 
 			tracker.resetJobs(ui.ctx as never);
 			tracker.handleStarted({ id: "run-suspend", asyncDir: runDir, agent: "worker" });
 			tickBy(t.mock.timers, 60);
-			assert.ok(ui.requestTimes.length >= 0);
+			const requestsBeforeSuspend = ui.requestTimes.length;
+			tickBy(t.mock.timers, 240);
+			assert.ok(ui.requestTimes.length >= requestsBeforeSuspend + 2, "mounted widget must animate before suspension");
 
+			// Mirror `suspendWidgetsForCompaction`: stop tracker animation, then unmount the widget.
 			(state as { widgetsSuspended?: boolean }).widgetsSuspended = true;
 			tracker.suspendWidgets();
+			ui.ctx.ui.setWidget(WIDGET_KEY, undefined);
+			const unmounted = ui.component;
+			assert.equal(unmounted, undefined, "suspension must unmount the widget");
+			const mountsAtSuspend = ui.mounts;
 			const requestsAtSuspend = ui.requestTimes.length;
 			tickBy(t.mock.timers, 320);
 			assert.equal(ui.requestTimes.length, requestsAtSuspend, "suspended widgets must not wake the animation timer");
 
 			(state as { widgetsSuspended?: boolean }).widgetsSuspended = false;
 			tracker.refreshWidget(ui.ctx as never);
-			tickBy(t.mock.timers, 240);
-			assert.ok(ui.requestTimes.length > requestsAtSuspend, "resume must restart animation");
+			assert.equal(ui.mounts, mountsAtSuspend + 1, "resume must mount a new widget component");
+			const requestsAtResume = ui.requestTimes.length;
+			tickBy(t.mock.timers, 400);
+			const resumedTimes = ui.requestTimes.slice(requestsAtResume);
+			assert.ok(resumedTimes.length >= 4, `resume must restart 80 ms animation on the remounted widget (got ${resumedTimes.length} repaints in 400 ms)`);
+			const gaps = resumedTimes.slice(1).map((time, index) => time - resumedTimes[index]!);
+			for (const gap of gaps) assert.ok(gap >= 64 && gap <= 96, `resumed animation interval ${gap} ms must stay near 80 ms`);
 
 			writeRunningStatus(runDir, "run-suspend", 3000, "complete");
 			tickBy(t.mock.timers, 120);
 			const requestsAtTerminal = ui.requestTimes.length;
 			tickBy(t.mock.timers, 320);
 			assert.equal(ui.requestTimes.length, requestsAtTerminal, "terminal status must stop the animation timer");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("reconciles terminal status on the next liveness sweep after a backward wall-clock step", (t) => {
+		// Node timers use a monotonic clock while `Date.now()` uses the wall clock; mock them separately so
+		// the 5,000 ms `setInterval` tick fires when `Date.now()` has advanced by only 4,998 ms.
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		let wallClock = 1_000_000;
+		t.mock.method(Date, "now", () => wallClock);
+		const asyncRoot = createTempDir("pi-liveness-clock-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "run-liveness");
+			writeRunningStatus(runDir, "run-liveness", 1000);
+			let terminal = 0;
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 5_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+				onJobTerminal: () => { terminal += 1; },
+			});
+			tracker.handleStarted({ id: "run-liveness", asyncDir: runDir, agent: "worker" });
+			// Flush the initial refresh while `status.json` still reports `"running"`.
+			t.mock.timers.tick(1);
+			assert.equal(terminal, 0);
+			writeRunningStatus(runDir, "run-liveness", 2000, "complete");
+			wallClock += 4_998;
+			t.mock.timers.tick(4_999);
+			assert.equal(terminal, 1, "first liveness sweep must reconcile terminal status despite the backward wall-clock offset");
+		} finally {
+			tracker?.dispose();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("throttles off-screen spinner repaints to 1 s to avoid 80 ms full-screen redraws, then resumes 80 ms when visible", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-offscreen-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		const terminal = {
+			rows: 10, columns: 120, kittyProtocolActive: false,
+			start() {}, stop() {}, async drainInput() {}, write() {}, moveBy() {}, hideCursor() {}, showCursor() {},
+			clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {},
+		};
+		const tui = new TuiMainScreen(terminal);
+		// `TuiMainScreen.requestRender()` defers via `process.nextTick`, which mock timers do not drive; schedule
+		// `renderNow()` on a 5 ms timeout so Pi's real main-screen differ chooses between line updates and full redraws.
+		const paintRequests: number[] = [];
+		const widgetTui = {
+			get fullRedraws() { return tui.fullRedraws; },
+			requestRender: () => {
+				paintRequests.push(Date.now());
+				setTimeout(() => tui.renderNow(), 5);
+			},
+		};
+		try {
+			const runDir = path.join(asyncRoot, "run-offscreen");
+			writeRunningStatus(runDir, "run-offscreen", 1000);
+			// Match Pi's interactive stack (transcript, widget, editor) with an editor taller than the 10-row
+			// terminal so the widget sits above the viewport.
+			tui.addChild({ render: () => Array.from({ length: 40 }, (_, index) => `transcript ${index}`), invalidate() {} });
+			const slot = { component: undefined as MountedWidgetComponent | undefined };
+			tui.addChild({ render: (width: number) => slot.component?.render(width) ?? [], invalidate() {} });
+			let editorRows = 14;
+			tui.addChild({ render: () => Array.from({ length: editorRows }, (_, index) => `editor ${index}`), invalidate() {} });
+			const ctx = {
+				hasUI: true,
+				ui: {
+					theme: widgetTheme,
+					getToolsExpanded: () => false,
+					setWidget: (_key: string, factory: WidgetFactory | undefined) => {
+						slot.component?.dispose?.();
+						slot.component = factory?.(widgetTui as never, widgetTheme);
+						widgetTui.requestRender();
+					},
+				},
+			};
+			tui.start();
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ctx as never);
+			tracker.handleStarted({ id: "run-offscreen", asyncDir: runDir, agent: "worker" });
+			tickBy(t.mock.timers, 1_000);
+			const fullRedrawsBefore = tui.fullRedraws;
+			paintRequests.length = 0;
+			tickBy(t.mock.timers, 4_000);
+			const fullRedraws = tui.fullRedraws - fullRedrawsBefore;
+			assert.ok(paintRequests.length >= 3, `off-screen spinner must still advance once per second (got ${paintRequests.length} repaints in 4 s)`);
+			assert.ok(fullRedraws > 0, "changed frames above the viewport must trigger full-screen redraws");
+			assert.ok(fullRedraws <= 5, `off-screen spinner must back off from 80 ms full redraws (got ${fullRedraws} full redraws in 4 s)`);
+
+			// Shrink the editor to bring the widget back into the viewport; the next 1 s repaint updates in place
+			// without incrementing `fullRedraws`, allowing the following tick to resume 80 ms animation within ~2 s.
+			editorRows = 2;
+			tickBy(t.mock.timers, 2_200);
+			const visibleFullRedrawsBefore = tui.fullRedraws;
+			paintRequests.length = 0;
+			tickBy(t.mock.timers, 1_000);
+			assert.ok(paintRequests.length >= 10, `visible spinner must resume 80 ms animation (got ${paintRequests.length} repaints in 1 s)`);
+			assert.equal(tui.fullRedraws, visibleFullRedrawsBefore, "visible spinner updates must not trigger full-screen redraws");
+		} finally {
+			tracker?.dispose();
+			tui.stop();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("repaints elapsed time once per second for a running workflow without a visible spinner", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1000 });
+		const asyncRoot = createTempDir("pi-mounted-quiet-clock-");
+		let tracker: ReturnType<AsyncJobTrackerModule["createAsyncJobTracker"]> | undefined;
+		try {
+			const runDir = path.join(asyncRoot, "wf-quiet");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ runId: "wf-quiet", mode: "workflow", state: "running", startedAt: 1000, lastUpdate: 1000, steps: [] }), "utf-8");
+			const ui = createMountingUiContext(5);
+			tracker = createTracker(createEventRecorder().pi, createState() as never, asyncRoot, {
+				pollIntervalMs: 1_000_000,
+				watch: (() => { throw new Error("native watcher disabled for test"); }) as never,
+			});
+			tracker.resetJobs(ui.ctx as never);
+			tracker.handleStarted({ id: "wf-quiet", asyncDir: runDir, mode: "workflow", agents: ["worker"] });
+			tickBy(t.mock.timers, 200);
+			const firstPaint = ui.component!.render(120).join("\n");
+			assert.doesNotMatch(firstPaint, /[\u2800-\u28ff]/, "workflow with no active lanes should render without a spinner");
+			ui.requestTimes.length = 0;
+			tickBy(t.mock.timers, 3_000);
+			assert.ok(ui.requestTimes.length >= 2 && ui.requestTimes.length <= 4, `live clock must repaint about once per second (got ${ui.requestTimes.length} repaints in 3 s)`);
+			assert.match(ui.component!.render(120).join("\n"), /3\.\ds/, "repainted widget must show updated elapsed time");
 		} finally {
 			tracker?.dispose();
 			removeTempDir(asyncRoot);

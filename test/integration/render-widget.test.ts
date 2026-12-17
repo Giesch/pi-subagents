@@ -696,8 +696,8 @@ describe("subagent async widget rendering", () => {
 		const workflowGraph = {
 			runId: "workflow-checklist-sentinel",
 			mode: "workflow",
-			// `projectWorkflowChecklist` sanitizes phase titles, labels, and errors, while `step.context` passes
-			// through raw into `formatWorkflowChecklistBottleneck` (`(${item.context})`).
+			// Collapsed mode renders the compact card's bottleneck summary; expanded mode renders per-lane rows
+			// with labels, errors, and raw `step.context` chips. Neither path may leak the sentinel character.
 			phases: [{ title: `phase${sentinel}title`, nodeIds }],
 			nodes: [
 				{ id: nodeIds[0], kind: "step", agent: "worker", label: "red tests", status: "running", flatIndex: 0, stepIndex: 0 },
@@ -1242,6 +1242,32 @@ describe("subagent async widget rendering", () => {
 			Date.now = originalNow;
 			renderWidget(createUiContext().ctx as never, []);
 			resetWidgetLayout();
+		}
+	});
+
+	it("formats progress age in expanded workflow lanes and multi-job chains from the render-pass timestamp", () => {
+		const originalNow = Date.now;
+		const progress = { progressText: "Reading files", progressUpdatedAt: 10_000 };
+		const workflow = {
+			asyncId: "workflow-progress-clock", asyncDir: "/tmp/workflow-progress-clock", status: "running", mode: "workflow", startedAt: 1_000, updatedAt: 12_400,
+			steps: [{ index: 0, workflowKey: "lane", agent: "worker", status: "running", ...progress }],
+		};
+		const chain = {
+			asyncId: "chain-progress-clock", asyncDir: "/tmp/chain-progress-clock", status: "running", mode: "chain", agents: ["first", "second"], startedAt: 1_000, updatedAt: 12_400,
+			parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }], chainStepCount: 1,
+			steps: [{ index: 0, agent: "first", status: "running", ...progress }, { index: 1, agent: "second", status: "running" }],
+		};
+		const single = { asyncId: "single-progress-clock", asyncDir: "/tmp/single-progress-clock", status: "running", mode: "single", agents: ["worker"], startedAt: 1_000, updatedAt: 12_400 };
+		try {
+			for (const jobs of [[workflow], [chain, single]]) {
+				// The first `Date.now()` read captures `12_999` (2 s age); any fallback `Date.now()` call inside the pass returns `13_000` (3 s age).
+				let reads = 0;
+				Date.now = () => (reads++ === 0 ? 12_999 : 13_000);
+				const text = buildWidgetLines(jobs, theme, 200, true, 3).join("\n");
+				assert.match(text, /progress: Reading files · updated 2s ago/, `${jobs[0]!.asyncId}: ${text}`);
+			}
+		} finally {
+			Date.now = originalNow;
 		}
 	});
 
@@ -3436,6 +3462,56 @@ describe("subagent async widget rendering", () => {
 			Date.now = () => 2_000;
 			component.render(120);
 			assert.ok(themeCalls > callsAfterWidthChange, "an animation-frame change should rebuild lines");
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("rebuilds cached colors on an idle widget when invalidated after a theme change", () => {
+		const originalNow = Date.now;
+		let palette = "old";
+		const switchingTheme = {
+			fg: (name: string, text: string) => `<${palette}:${name}>${text}`,
+			bold: (text: string) => text,
+			getThinkingBorderColor: (_level: string) => (text: string) => text,
+		};
+		try {
+			Date.now = () => 1_000;
+			const ui = createUiContext();
+			// Completed jobs have no live clock, so `render()` reuses cached lines until `invalidate()` clears them.
+			renderWidget(ui.ctx as never, [{ asyncId: "run-idle-theme", asyncDir: "/tmp/run-idle-theme", status: "complete", mode: "single", agents: ["scout"], startedAt: 500, updatedAt: 1_000 }]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof switchingTheme) => { render(width: number): string[]; invalidate?(): void })({ requestRender() {} }, switchingTheme);
+			assert.match(component.render(180).join("\n"), /<old:/);
+			palette = "new";
+			Date.now = () => 5_000;
+			assert.match(component.render(180).join("\n"), /<old:/, "idle widget must reuse cached lines before invalidation");
+			// Inherited `Container.invalidate()` only invalidates children, so the widget must override `invalidate()` to drop its template cache.
+			component.invalidate?.();
+			const repainted = component.render(180).join("\n");
+			assert.match(repainted, /<new:/);
+			assert.doesNotMatch(repainted, /<old:/);
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("advances a throttled off-screen spinner after a backward clock step", () => {
+		const originalNow = Date.now;
+		let fullRedraws = 0;
+		try {
+			Date.now = () => 10_000;
+			const ui = createUiContext();
+			renderWidget(ui.ctx as never, [{ asyncId: "run-offscreen-clock", asyncDir: "/tmp/run-offscreen-clock", status: "running", mode: "single", agents: ["worker"], startedAt: 9_000, updatedAt: 10_000, steps: [{ index: 0, agent: "worker", status: "running" }] }]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void; readonly fullRedraws: number }, widgetTheme: typeof theme) => { render(width: number): string[] })({ requestRender() {}, get fullRedraws() { return fullRedraws; } }, theme);
+			const glyph = (): string => firstRunningGlyph(component.render(180).join("\n"));
+			const first = glyph();
+			fullRedraws += 1;
+			Date.now = () => 10_080;
+			assert.equal(glyph(), first, "full-redraw throttle must hold the spinner frame between 1 s steps");
+			Date.now = () => 9_000;
+			assert.notEqual(glyph(), first);
 		} finally {
 			Date.now = originalNow;
 			renderWidget(createUiContext().ctx as never, []);

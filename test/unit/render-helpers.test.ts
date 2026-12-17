@@ -1106,7 +1106,32 @@ test("untrusted detail fields (errors, output, tools, paths) cannot smuggle the 
 		updatedAt: 2_000,
 		steps: [{ index: 0, agent: "worker", status: "running", currentTool: poison("step-tool"), currentToolStartedAt: 1_500 }],
 	};
-	for (const jobs of [[job], [singleJob], [sequentialChainJob, singleJob]]) {
+	// `step.context` flows raw into `formatLaneChip` (`[context]`) via both `widgetParallelAgentDetails` and `widgetLaneDetailLines`.
+	const contextChipChain: AsyncJobState = {
+		asyncId: "detail-sentinel-chip",
+		asyncDir: "/tmp/detail-sentinel-chip",
+		status: "running",
+		mode: "chain",
+		agents: ["worker", "reviewer"],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		steps: [
+			{ index: 0, agent: "worker", status: "running", workflowKey: "lane-a", context: poison("fork") as never },
+			{ index: 1, agent: "reviewer", status: "pending", workflowKey: "lane-c", context: true as never },
+		],
+	};
+	const contextChipSingle: AsyncJobState = {
+		asyncId: "detail-sentinel-chip-single",
+		asyncDir: "/tmp/detail-sentinel-chip-single",
+		status: "running",
+		mode: "single",
+		agents: ["worker"],
+		context: "fresh",
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		steps: [{ index: 0, agent: "worker", status: "running", workflowKey: "lane-b", context: poison("fork") as never }],
+	};
+	for (const jobs of [[job], [singleJob], [sequentialChainJob, singleJob], [contextChipChain, singleJob], [contextChipSingle, singleJob]]) {
 		for (const expanded of [false, true]) {
 			const text = buildWidgetLines(jobs, theme, 200, expanded, 3).join("\n");
 			assert.ok(!text.includes(RUNNING_GLYPH_SENTINEL), `${jobs[0]!.asyncId} expanded=${expanded}: ${text}`);
