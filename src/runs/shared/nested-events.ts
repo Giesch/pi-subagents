@@ -1005,6 +1005,17 @@ export function hasLiveNestedDescendants(children: NestedRunSummary[] | undefine
 	return false;
 }
 
+export function hasLiveAsyncJobWork(job: Pick<AsyncJobState, "status" | "steps" | "nestedChildren">): boolean {
+	if (job.status === "running") return true;
+	if (hasLiveNestedDescendants(job.nestedChildren)) return true;
+	if (job.steps) {
+		for (const step of job.steps) {
+			if (step.status === "running" || hasLiveNestedDescendants(step.children)) return true;
+		}
+	}
+	return false;
+}
+
 export function nestedSummaryFromAsyncStatus(status: AsyncStatus, asyncDir: string, fallback: { id: string; parentRunId: string; parentStepIndex?: number; depth: number; path?: Array<{ runId: string; stepIndex?: number; agent?: string }>; mode?: SubagentRunMode; ts: number }): NestedRunSummary {
 	return {
 		id: status.runId || fallback.id,

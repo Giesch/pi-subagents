@@ -3,12 +3,15 @@ import { describe, it } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { extractToolArgsPreview } from "../../src/shared/utils.ts";
 
-const { buildWidgetLines, clearLegacyResultAnimationTimer, compactTaskText, projectAsyncLane, renderWidget, widgetRenderKey } = await import("../../src/tui/render.ts") as {
+const { buildWidgetLines, clearLegacyResultAnimationTimer, compactTaskText, inlineWorkflowRenderKey, projectAsyncLane, registerAsyncWidgetAnimationWakeup, renderWidget, setInlineWorkflowCoverage, widgetRenderKey } = await import("../../src/tui/render.ts") as {
 	buildWidgetLines: (jobs: Array<Record<string, unknown>>, theme: { fg(name: string, text: string): string; bold(text: string): string; getThinkingBorderColor(level: string): (text: string) => string }, width?: number, expanded?: boolean, frame?: number, sessionCwd?: string) => string[];
 	clearLegacyResultAnimationTimer: (context: { state: { subagentResultAnimationTimer?: ReturnType<typeof setInterval> } }) => void;
 	compactTaskText: (task: string | undefined, label?: string) => string | undefined;
+	inlineWorkflowRenderKey: (job: Record<string, unknown>, children: Array<Record<string, unknown>>) => string;
 	projectAsyncLane: (job: Record<string, unknown>, selectedStep?: Record<string, unknown>, sessionCwd?: string) => { label?: string; role: string; phase?: string; state: string; gate?: string; next?: string; output?: string; workspace?: string; workspaceIsSessionDir?: true; ref: string; chips: string[] } | undefined;
+	registerAsyncWidgetAnimationWakeup: (ui: unknown, callback: () => void) => () => void;
 	renderWidget: (ctx: Record<string, unknown>, jobs: Array<Record<string, unknown>>, initiallyCollapsed?: boolean, layout?: string, fleetCommand?: boolean) => void;
+	setInlineWorkflowCoverage: (ui: unknown, coverage: ReadonlyMap<string, string>) => void;
 	widgetRenderKey: (job: Record<string, unknown>, expanded?: boolean) => string;
 };
 
@@ -687,6 +690,38 @@ describe("subagent async widget rendering", () => {
 		assert.doesNotMatch(text, /bottleneck · paused-first/);
 	});
 
+	it("keeps the running-glyph sentinel out of checklist phase and bottleneck summaries", () => {
+		const sentinel = "\uFFFC";
+		const nodeIds = ["issue.red-tests", "issue.review"];
+		const workflowGraph = {
+			runId: "workflow-checklist-sentinel",
+			mode: "workflow",
+			// Collapsed mode renders the compact card's bottleneck summary; expanded mode renders per-lane rows
+			// with labels, errors, and raw `step.context` chips. Neither path may leak the sentinel character.
+			phases: [{ title: `phase${sentinel}title`, nodeIds }],
+			nodes: [
+				{ id: nodeIds[0], kind: "step", agent: "worker", label: "red tests", status: "running", flatIndex: 0, stepIndex: 0 },
+				{ id: nodeIds[1], kind: "step", agent: "reviewer", label: `review${sentinel}label`, status: "failed", error: `boom${sentinel}fail`, flatIndex: 1, stepIndex: 1 },
+			],
+		};
+		for (const expanded of [false, true]) {
+			const text = buildWidgetLines([{
+				asyncId: "workflow-checklist-sentinel",
+				asyncDir: "/tmp/workflow-checklist-sentinel",
+				status: "running",
+				mode: "workflow",
+				workflowGraph,
+				steps: [
+					{ index: 0, workflowKey: nodeIds[0], agent: "worker", label: "red tests", phase: `phase${sentinel}title`, status: "running" },
+					{ index: 1, workflowKey: nodeIds[1], agent: "reviewer", label: `review${sentinel}label`, phase: `phase${sentinel}title`, status: "failed", error: `boom${sentinel}fail`, context: `fork${sentinel}x` as never },
+				],
+			}], theme, 180, expanded, 3);
+			const summaryLines = text.filter((line) => line.includes("bottleneck ·") || line.includes("Checklist") || /phase title \d/.test(line));
+			if (!expanded) assert.ok(summaryLines.some((line) => line.includes("bottleneck ·")), `expanded=${expanded}: ${text.join("\n")}`);
+			for (const line of text) assert.ok(!line.includes(sentinel), `expanded=${expanded}: ${line}`);
+		}
+	});
+
 	it("renders a workflow failure detail once in expanded checklist output", () => {
 		const detail = "review failed with one canonical diagnostic";
 		const text = buildWidgetLines([{
@@ -1177,6 +1212,132 @@ describe("subagent async widget rendering", () => {
 		resetWidgetLayout();
 	});
 
+	it("ages reported progress against the render pass clock so the age tracks templateSecondBucket", () => {
+		resetWidgetLayout();
+		const originalNow = Date.now;
+		try {
+			Date.now = () => 12_400;
+			const ui = createUiContext();
+			renderWidget(ui.ctx as never, [{
+				asyncId: "progress-clock",
+				asyncDir: "/tmp/progress-clock",
+				status: "running",
+				mode: "single",
+				agents: ["worker"],
+				startedAt: 1_000,
+				updatedAt: 12_400,
+				steps: [{ index: 0, agent: "worker", status: "running", description: "Do the work", progressText: "Reading files", progressUpdatedAt: 10_000 }],
+			}]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })(
+				{ requestRender: () => {} },
+				theme,
+			);
+			assert.match(component.render(180).join("\n"), /progress: Reading files · updated 2s ago/);
+			// Same second bucket (12) reuses the cached template; bucket 13 rebuilds it.
+			Date.now = () => 12_980;
+			assert.match(component.render(180).join("\n"), /progress: Reading files · updated 2s ago/);
+			Date.now = () => 13_200;
+			assert.match(component.render(180).join("\n"), /progress: Reading files · updated 3s ago/);
+		} finally {
+			Date.now = originalNow;
+			resetWidgetLayout();
+		}
+	});
+
+	it("threads the widget render clock through multi-job parallel and chain details", () => {
+		resetWidgetLayout();
+		const originalNow = Date.now;
+		try {
+			withStdoutSize(80, 180, () => {
+				let renderClock = 12_400;
+				let renderNowCalls = 0;
+				Date.now = () => {
+					renderNowCalls++;
+					return renderNowCalls === 1 ? renderClock : renderClock + 40_000;
+				};
+				const ui = createUiContext();
+				(ui.ctx.ui as { getToolsExpanded?: () => boolean }).getToolsExpanded = () => true;
+				renderWidget(ui.ctx as never, [
+					{
+						asyncId: "multi-parallel-clock",
+						asyncDir: "/tmp/multi-parallel-clock",
+						status: "running",
+						mode: "parallel",
+						agents: ["worker-a"],
+						startedAt: 1_000,
+						updatedAt: 12_400,
+						activeParallelGroup: true,
+						runningSteps: 1,
+						stepsTotal: 1,
+						steps: [
+							{ index: 0, agent: "worker-a", status: "running", description: "Audit A", progressText: "Scanning A", progressUpdatedAt: 10_000 },
+						],
+					},
+					{
+						asyncId: "multi-chain-clock",
+						asyncDir: "/tmp/multi-chain-clock",
+						status: "running",
+						mode: "chain",
+						agents: ["scout", "reviewer"],
+						startedAt: 1_000,
+						updatedAt: 12_400,
+						chainStepCount: 2,
+						parallelGroups: [{ stepIndex: 1, start: 1, count: 1 }],
+						steps: [
+							{ index: 0, agent: "scout", status: "running", description: "Scout repo", progressText: "Reading tree", progressUpdatedAt: 10_000 },
+							{ index: 1, agent: "reviewer", status: "queued", description: "Review diff" },
+						],
+					},
+				]);
+				const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })(
+					{ requestRender: () => {} },
+					theme,
+				);
+				renderNowCalls = 0;
+				const firstText = component.render(180).join("\n");
+				assert.equal(renderNowCalls, 1, "multi-job widget render should read Date.now once and thread projection.now");
+				assert.match(firstText, /progress: Scanning A · updated 2s ago/);
+				assert.match(firstText, /progress: Reading tree · updated 2s ago/);
+
+				renderClock = 13_200;
+				renderNowCalls = 0;
+				const nextText = component.render(180).join("\n");
+				assert.equal(renderNowCalls, 1);
+				assert.match(nextText, /progress: Scanning A · updated 3s ago/);
+				assert.match(nextText, /progress: Reading tree · updated 3s ago/);
+			});
+		} finally {
+			Date.now = originalNow;
+			resetWidgetLayout();
+		}
+	});
+
+	it("formats progress age in expanded workflow lanes and multi-job chains from the render-pass timestamp", () => {
+		const originalNow = Date.now;
+		const progress = { progressText: "Reading files", progressUpdatedAt: 10_000 };
+		const workflow = {
+			asyncId: "workflow-progress-clock", asyncDir: "/tmp/workflow-progress-clock", status: "running", mode: "workflow", startedAt: 1_000, updatedAt: 12_400,
+			steps: [{ index: 0, workflowKey: "lane", agent: "worker", status: "running", ...progress }],
+		};
+		const chain = {
+			asyncId: "chain-progress-clock", asyncDir: "/tmp/chain-progress-clock", status: "running", mode: "chain", agents: ["first", "second"], startedAt: 1_000, updatedAt: 12_400,
+			parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }], chainStepCount: 1,
+			steps: [{ index: 0, agent: "first", status: "running", ...progress }, { index: 1, agent: "second", status: "running" }],
+		};
+		const single = { asyncId: "single-progress-clock", asyncDir: "/tmp/single-progress-clock", status: "running", mode: "single", agents: ["worker"], startedAt: 1_000, updatedAt: 12_400 };
+		try {
+			for (const jobs of [[workflow], [chain, single]]) {
+				// The first `Date.now()` read captures `12_999` (2 s age); any fallback `Date.now()` call inside the pass returns `13_000` (3 s age).
+				let reads = 0;
+				Date.now = () => (reads++ === 0 ? 12_999 : 13_000);
+				const text = buildWidgetLines(jobs, theme, 200, true, 3).join("\n");
+				assert.match(text, /progress: Reading files · updated 2s ago/, `${jobs[0]!.asyncId}: ${text}`);
+			}
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
 	it("uses a bounded string-array snapshot widget in RPC mode", () => {
 		const ui = createUiContext();
 		(ui.ctx as { mode?: string }).mode = "rpc";
@@ -1424,6 +1585,24 @@ describe("subagent async widget rendering", () => {
 				}
 			});
 		}
+		resetWidgetLayout();
+	});
+
+	it("refits a mounted non-live widget after a height-only terminal resize", () => {
+		resetWidgetLayout();
+		const queued = Array.from({ length: 4 }, (_, index) => ({
+			asyncId: `queued-${index}`, asyncDir: `/tmp/queued-${index}`, status: "queued" as const, mode: "single" as const, agents: [`worker-${index}`],
+		}));
+		const ui = createUiContext();
+		const component = withStdoutSize(40, 120, () => {
+			renderWidget(ui.ctx as never, queued);
+			return (ui.widgets.at(-1) as (tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })({ requestRender() {} }, theme);
+		});
+		const tall = withStdoutSize(40, 120, () => component.render(120));
+		assert.ok(tall.length > 1, `40 rows should show the multi-line card: ${tall.join("\n")}`);
+		// Keep the mounted component, width (120), and idle `secondBucket` (-1) fixed so only `templateRows` changes.
+		const short = withStdoutSize(20, 120, () => component.render(120));
+		assert.equal(short.length, 1, `20 rows should collapse to the single-line tier: ${short.join("\n")}`);
 		resetWidgetLayout();
 	});
 
@@ -3164,6 +3343,164 @@ describe("subagent async widget rendering", () => {
 		}
 	});
 
+	it("advances the glyph exactly one frame per jittered ~80 ms tick with no skip or repeat", () => {
+		const originalNow = Date.now;
+		const FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+		const glyphIndex = (lines: string[]): number => FRAMES.indexOf(firstRunningGlyph(lines.find((line) => firstRunningGlyph(line)) ?? ""));
+		try {
+			Date.now = () => 1_000;
+			const ui = createUiContext();
+			renderWidget(ui.ctx as never, [{ asyncId: "run-jitter", asyncDir: "/tmp/run", status: "running", mode: "single", agents: ["scout"], updatedAt: 1_000 }]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })(
+				{ requestRender: () => {} },
+				theme,
+			);
+			// Timestamps cross 80 ms bucket boundaries where `Math.floor(now / 80)` would repeat or skip frames.
+			const clocks = [1_000, 1_080, 1_159, 1_241, 1_320, 1_399, 1_481];
+			const indices: number[] = [];
+			for (const clock of clocks) {
+				Date.now = () => clock;
+				indices.push(glyphIndex(component.render(180)));
+			}
+			for (let i = 1; i < indices.length; i++) {
+				assert.equal((indices[i]! - indices[i - 1]! + FRAMES.length) % FRAMES.length, 1, `tick ${i} (${clocks[i]}ms) must advance exactly one frame: ${indices.join(",")}`);
+			}
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("reuses the exact template reference for sub-frame repaints and skips glyph work", () => {
+		const originalNow = Date.now;
+		let themeCalls = 0;
+		const countingTheme = {
+			fg: (_name: string, text: string) => { themeCalls += 1; return text; },
+			bold: (text: string) => text,
+		};
+		try {
+			Date.now = () => 1_000;
+			const ui = createUiContext();
+			renderWidget(ui.ctx as never, [{ asyncId: "run-subframe", asyncDir: "/tmp/run", status: "running", mode: "single", agents: ["scout"], updatedAt: 1_000 }]);
+			const component = (ui.widgets.at(-1) as (_tui: unknown, widgetTheme: typeof theme) => { render(width: number): string[] })(undefined, countingTheme);
+			const first = component.render(180);
+			const callsAfterFirst = themeCalls;
+
+			Date.now = () => 1_020;
+			const subFrame = component.render(180);
+			assert.equal(subFrame, first, "sub-frame repaint must return the same string[] reference");
+			assert.equal(themeCalls, callsAfterFirst, "sub-frame repaint must not rebuild the template");
+
+			Date.now = () => 1_080;
+			const nextFrame = component.render(180);
+			const runningLine = (lines: string[]): string => lines.find((line) => firstRunningGlyph(line)) ?? "";
+			assert.notEqual(nextFrame, first, "an 80 ms frame advances the glyph");
+			assert.notEqual(firstRunningGlyph(runningLine(nextFrame)), firstRunningGlyph(runningLine(first)));
+			assert.equal(themeCalls, callsAfterFirst, "an 80 ms glyph advance must make zero extra theme calls");
+
+			Date.now = () => 2_000;
+			component.render(180);
+			assert.ok(themeCalls > callsAfterFirst, "a second rollover while running rebuilds the template");
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("does not re-run coverage serialization on an 80 ms animation tick", () => {
+		const originalNow = Date.now;
+		let themeCalls = 0;
+		const countingTheme = {
+			fg: (_name: string, text: string) => { themeCalls += 1; return text; },
+			bold: (text: string) => text,
+		};
+		// Track Map.get calls directly; themeCalls alone cannot prove computeCovered was skipped.
+		class CountingMap extends Map<string, string> {
+			getCalls = 0;
+			override get(key: string): string | undefined {
+				this.getCalls += 1;
+				return super.get(key);
+			}
+		}
+		try {
+			Date.now = () => 1_000;
+			const ui = createUiContext();
+			const parent = { asyncId: "wf", asyncDir: "/tmp/wf", mode: "workflow", status: "running", startedAt: 1_000, updatedAt: 1_000,
+				steps: [{ index: 0, workflowKey: "lane-a", runId: "wf-child", agent: "worker", status: "running" }] };
+			const child = { asyncId: "wf-child", asyncDir: "/tmp/wf-child", parentWorkflowRunId: "wf", workflowKey: "lane-a",
+				mode: "single", agents: ["worker"], status: "running", startedAt: 1_000, updatedAt: 1_000, steps: [{ index: 0, agent: "worker", status: "running" }] };
+			renderWidget(ui.ctx as never, [parent, child]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })(
+				{ requestRender: () => {} },
+				countingTheme,
+			);
+			const coverage = new CountingMap([["wf", inlineWorkflowRenderKey(parent, [child])]]);
+			setInlineWorkflowCoverage(ui.ctx.ui, coverage);
+			component.render(180);
+			const getsAfterCovered = coverage.getCalls;
+			const callsAfterCovered = themeCalls;
+			assert.ok(getsAfterCovered > 0, "the first render after a coverage change serializes coverage once");
+			assert.ok(callsAfterCovered > 0);
+
+			Date.now = () => 1_080;
+			component.render(180);
+			assert.equal(coverage.getCalls, getsAfterCovered, "an 80 ms tick must not re-serialize the coverage key");
+			assert.equal(themeCalls, callsAfterCovered, "an 80 ms frame with active coverage must not rebuild structural layout");
+
+			Date.now = () => 1_100;
+			component.render(180);
+			assert.equal(coverage.getCalls, getsAfterCovered, "a sub-frame repaint must not re-serialize the coverage key");
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("wakes the tracker when a hidden running glyph becomes visible again", () => {
+		const originalNow = Date.now;
+		try {
+			Date.now = () => 1_000;
+			const ui = createUiContext();
+			const parent = { asyncId: "wf", asyncDir: "/tmp/wf", mode: "workflow", status: "running", startedAt: 1_000, updatedAt: 1_000,
+				steps: [{ index: 0, workflowKey: "lane-a", runId: "wf-child", agent: "worker", status: "running" }] };
+			const child = { asyncId: "wf-child", asyncDir: "/tmp/wf-child", parentWorkflowRunId: "wf", workflowKey: "lane-a",
+				mode: "single", agents: ["worker"], status: "running", startedAt: 1_000, updatedAt: 1_000, steps: [{ index: 0, agent: "worker", status: "running" }] };
+			renderWidget(ui.ctx as never, [parent, child]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })(
+				{ requestRender: () => {} },
+				theme,
+			);
+			let wakeups = 0;
+			const cleanup = registerAsyncWidgetAnimationWakeup(ui.ctx.ui, () => { wakeups += 1; });
+
+			setInlineWorkflowCoverage(ui.ctx.ui, new Map([["wf", inlineWorkflowRenderKey(parent, [child])]]));
+			assert.ok(wakeups >= 1, "a structural coverage change must wake the tracker");
+			const covered = component.render(180).join("\n");
+			assert.doesNotMatch(covered, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u, "covered workflow hides its running glyph");
+
+			const before = wakeups;
+			setInlineWorkflowCoverage(ui.ctx.ui, new Map());
+			assert.ok(wakeups > before, "revoking coverage must wake the tracker");
+			const revealed = component.render(180).join("\n");
+			assert.match(revealed, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u, "revoked coverage reveals the running glyph");
+
+			const beforeToggle = wakeups;
+			(component as unknown as { handleMouse(event: Record<string, unknown>): unknown }).handleMouse({ type: "click", button: "left", y: 0, shift: false, alt: false, ctrl: false });
+			assert.ok(wakeups > beforeToggle, "toggling collapse must wake the tracker");
+
+			cleanup();
+			let second = 0;
+			registerAsyncWidgetAnimationWakeup(ui.ctx.ui, () => { second += 1; });
+			const staleBefore = wakeups;
+			setInlineWorkflowCoverage(ui.ctx.ui, new Map([["wf", inlineWorkflowRenderKey(parent, [child])]]));
+			assert.equal(wakeups, staleBefore, "a cleaned-up callback must not fire");
+			assert.ok(second >= 1, "the current callback fires");
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
 	it("memoizes component render output by width and animation frame", () => {
 		const originalNow = Date.now;
 		let themeCalls = 0;
@@ -3192,6 +3529,56 @@ describe("subagent async widget rendering", () => {
 			Date.now = () => 2_000;
 			component.render(120);
 			assert.ok(themeCalls > callsAfterWidthChange, "an animation-frame change should rebuild lines");
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("rebuilds cached colors on an idle widget when invalidated after a theme change", () => {
+		const originalNow = Date.now;
+		let palette = "old";
+		const switchingTheme = {
+			fg: (name: string, text: string) => `<${palette}:${name}>${text}`,
+			bold: (text: string) => text,
+			getThinkingBorderColor: (_level: string) => (text: string) => text,
+		};
+		try {
+			Date.now = () => 1_000;
+			const ui = createUiContext();
+			// Completed jobs have no live clock, so `render()` reuses cached lines until `invalidate()` clears them.
+			renderWidget(ui.ctx as never, [{ asyncId: "run-idle-theme", asyncDir: "/tmp/run-idle-theme", status: "complete", mode: "single", agents: ["scout"], startedAt: 500, updatedAt: 1_000 }]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof switchingTheme) => { render(width: number): string[]; invalidate?(): void })({ requestRender() {} }, switchingTheme);
+			assert.match(component.render(180).join("\n"), /<old:/);
+			palette = "new";
+			Date.now = () => 5_000;
+			assert.match(component.render(180).join("\n"), /<old:/, "idle widget must reuse cached lines before invalidation");
+			// Inherited `Container.invalidate()` only invalidates children, so the widget must override `invalidate()` to drop its template cache.
+			component.invalidate?.();
+			const repainted = component.render(180).join("\n");
+			assert.match(repainted, /<new:/);
+			assert.doesNotMatch(repainted, /<old:/);
+		} finally {
+			Date.now = originalNow;
+			renderWidget(createUiContext().ctx as never, []);
+		}
+	});
+
+	it("advances a throttled off-screen spinner after a backward clock step", () => {
+		const originalNow = Date.now;
+		let fullRedraws = 0;
+		try {
+			Date.now = () => 10_000;
+			const ui = createUiContext();
+			renderWidget(ui.ctx as never, [{ asyncId: "run-offscreen-clock", asyncDir: "/tmp/run-offscreen-clock", status: "running", mode: "single", agents: ["worker"], startedAt: 9_000, updatedAt: 10_000, steps: [{ index: 0, agent: "worker", status: "running" }] }]);
+			const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void; readonly fullRedraws: number }, widgetTheme: typeof theme) => { render(width: number): string[] })({ requestRender() {}, get fullRedraws() { return fullRedraws; } }, theme);
+			const glyph = (): string => firstRunningGlyph(component.render(180).join("\n"));
+			const first = glyph();
+			fullRedraws += 1;
+			Date.now = () => 10_080;
+			assert.equal(glyph(), first, "full-redraw throttle must hold the spinner frame between 1 s steps");
+			Date.now = () => 9_000;
+			assert.notEqual(glyph(), first);
 		} finally {
 			Date.now = originalNow;
 			renderWidget(createUiContext().ctx as never, []);

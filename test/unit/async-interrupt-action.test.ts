@@ -157,7 +157,7 @@ async function waitUntil<T>(read: () => T | undefined, timeoutMs = 5_000): Promi
 	throw new Error("Timed out waiting for async control test condition.");
 }
 
-function executorWithKill(state: SubagentState, kill: (pid: number, signal?: NodeJS.Signals | 0) => boolean, options: { allowMutatingManagementActions?: boolean } = {}) {
+function executorWithKill(state: SubagentState, kill: (pid: number, signal?: NodeJS.Signals | 0) => boolean, options: { allowMutatingManagementActions?: boolean; dismissAsyncJob?: (runIds: string[], ctx: unknown) => void } = {}) {
 	return createSubagentExecutor({
 		pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName() { return "parent"; } } as any,
 		state,
@@ -1302,6 +1302,78 @@ describe("async interrupt action", () => {
 			assert.equal(stopDirResult.isError, true);
 			assert.doesNotMatch(text(stopDirResult), /Stop requested/);
 			assert.equal(fs.existsSync(path.join(asyncDir, "control", "stop.json")), false);
+		} finally {
+			cleanup(runId, asyncDir);
+		}
+	});
+
+	it("routes the dismissed workflow removal through the tracker so running ids and watchers release", async () => {
+		const state = createState();
+		state.currentSessionId = "session";
+		const runId = `dismiss-widget-refresh-${Date.now().toString(36)}`;
+		const asyncDir = createRunningAsync(state, runId, { track: true, sessionId: "session", mode: "workflow" });
+		const dismissed: Array<{ runIds: string[]; ctx: unknown }> = [];
+		try {
+			const executor = executorWithKill(state, () => {
+				throw new Error("dismiss must not inspect or signal the workflow pid");
+			}, { dismissAsyncJob: (runIds, dismissCtx) => {
+				dismissed.push({ runIds, ctx: dismissCtx });
+				// Simulate `tracker.dismissJob` removing the tracked entry.
+				for (const id of runIds) state.asyncJobs.delete(id);
+			} });
+			const uiCtx = { ...ctx(), hasUI: true };
+			const result = await executor.execute("dismiss", { action: "dismiss", id: runId }, new AbortController().signal, undefined, uiCtx);
+
+			assert.equal(result.isError, undefined);
+			assert.equal(dismissed.length, 1, "dismiss removes the run through the tracker, not a bare state.asyncJobs delete");
+			assert.ok(dismissed[0]!.runIds.includes(runId), "the tracker is told which run id to forget");
+			assert.equal(dismissed[0]!.ctx, uiCtx, "removal happens for the dismissing UI context");
+			assert.equal(state.asyncJobs.has(runId), false, "dismiss removes the job from the live set");
+		} finally {
+			cleanup(runId, asyncDir);
+		}
+	});
+
+	it("routes a headless dismissal through the tracker too, so its watchers and running id release", async () => {
+		const state = createState();
+		state.currentSessionId = "session";
+		const runId = `dismiss-headless-${Date.now().toString(36)}`;
+		const asyncDir = createRunningAsync(state, runId, { track: true, sessionId: "session", mode: "workflow" });
+		const dismissed: Array<{ runIds: string[]; ctx: unknown }> = [];
+		try {
+			const executor = executorWithKill(state, () => {
+				throw new Error("dismiss must not inspect or signal the workflow pid");
+			}, { dismissAsyncJob: (runIds, dismissCtx) => {
+				dismissed.push({ runIds, ctx: dismissCtx });
+				for (const id of runIds) state.asyncJobs.delete(id);
+			} });
+			const headlessCtx = { ...ctx(), hasUI: false };
+			const result = await executor.execute("dismiss", { action: "dismiss", id: runId }, new AbortController().signal, undefined, headlessCtx);
+
+			assert.equal(result.isError, undefined);
+			assert.equal(dismissed.length, 1, "headless dismiss still removes the run through the tracker");
+			assert.ok(dismissed[0]!.runIds.includes(runId), "the tracker is told which run id to forget");
+			assert.equal(dismissed[0]!.ctx, headlessCtx, "the tracker receives the headless context and skips the repaint");
+			assert.equal(state.asyncJobs.has(runId), false, "dismiss removes the job from the live set");
+		} finally {
+			cleanup(runId, asyncDir);
+		}
+	});
+
+	it("does not touch the tracker when a dismiss is rejected", async () => {
+		const state = createState();
+		state.currentSessionId = "session";
+		const runId = `dismiss-reject-no-refresh-${Date.now().toString(36)}`;
+		// Single-agent runs cannot be dismissed.
+		const asyncDir = createRunningAsync(state, runId, { track: true, sessionId: "session", mode: "single" });
+		const dismissed: unknown[] = [];
+		try {
+			const executor = executorWithKill(state, () => true, { dismissAsyncJob: (runIds) => dismissed.push(runIds) });
+			const uiCtx = { ...ctx(), hasUI: true };
+			const result = await executor.execute("dismiss", { action: "dismiss", id: runId }, new AbortController().signal, undefined, uiCtx);
+
+			assert.equal(result.isError, true);
+			assert.equal(dismissed.length, 0, "a rejected dismiss leaves the tracker untouched");
 		} finally {
 			cleanup(runId, asyncDir);
 		}
