@@ -1369,23 +1369,45 @@ function jobRowHeader(job: AsyncJobState): LaneRowHeader {
 	};
 }
 
-/** Tool uses, tokens and turns are left out: every row this line goes under states them in `widgetStats`. */
-function widgetActivity(job: AsyncJobState): string {
+type ActivitySummaryInput = Pick<AgentProgress, "activityState" | "lastActivityAt"> & {
+	currentTool?: string;
+	currentToolStartedAt?: number;
+	currentPath?: string;
+	turnCount?: number;
+	toolCount?: number;
+};
+
+function formatActivitySummary(
+	input: ActivitySummaryInput,
+	snapshotNow?: number,
+	fallbackState?: string,
+	includeCounts = false,
+): string {
 	const facts: string[] = [];
-	if (job.currentTool && job.currentToolStartedAt !== undefined && job.updatedAt !== undefined) facts.push(`${stripGlyphSentinel(job.currentTool)} ${formatDuration(Math.max(0, job.updatedAt - job.currentToolStartedAt))}`);
-	else if (job.currentTool) facts.push(stripGlyphSentinel(job.currentTool));
-	if (job.currentPath) facts.push(shortenPath(job.currentPath));
-	const activity = buildLiveStatusLine(job, job.updatedAt);
+	if (input.currentTool && input.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${stripGlyphSentinel(input.currentTool)} ${formatDuration(Math.max(0, snapshotNow - input.currentToolStartedAt))}`);
+	else if (input.currentTool) facts.push(stripGlyphSentinel(input.currentTool));
+	if (input.currentPath) facts.push(shortenPath(input.currentPath));
+	if (includeCounts) {
+		if (input.turnCount !== undefined) facts.push(formatTurnWords(input.turnCount));
+		if (input.toolCount !== undefined) facts.push(formatToolUseStat(input.toolCount));
+	}
+	const activity = buildLiveStatusLine(input, snapshotNow);
 	if (activity && facts.length) return `${activity} · ${facts.join(" · ")}`;
 	if (activity) return activity;
 	if (facts.length) return facts.join(" · ");
-	if (job.status === "running") return "thinking…";
-	if (job.status === "queued") return "queued…";
-	if (job.status === "paused") return "Paused";
-	if (job.status === "stopped") return "Stopped";
-	if (job.status === "partial") return "Partial";
-	if (job.status === "failed") return "Failed";
+	if (fallbackState === undefined) return "";
+	if (fallbackState === "running") return "thinking…";
+	if (fallbackState === "queued" || fallbackState === "pending") return "queued…";
+	if (fallbackState === "paused") return "Paused";
+	if (fallbackState === "stopped") return "Stopped";
+	if (fallbackState === "partial") return "Partial";
+	if (fallbackState === "failed") return "Failed";
 	return "Done";
+}
+
+/** Tool uses, tokens and turns are left out: every row this line goes under states them in `widgetStats`. */
+function widgetActivity(job: AsyncJobState): string {
+	return formatActivitySummary(job, job.updatedAt, job.status);
 }
 
 function widgetStepRunningSeed(step: NonNullable<AsyncJobState["steps"]>[number], fallbackIndex?: number): number | undefined {
@@ -1787,14 +1809,7 @@ function compactWorkflowWidgetBodyLines(job: AsyncJobState, theme: Theme, frame:
 
 /** Turns, tool uses, tokens and duration are the row's stats segment; this line says only what the step is doing now. */
 function widgetStepActivity(step: NonNullable<AsyncJobState["steps"]>[number], snapshotNow?: number): string {
-	const facts: string[] = [];
-	if (step.currentTool && step.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${stripGlyphSentinel(step.currentTool)} ${formatDuration(Math.max(0, snapshotNow - step.currentToolStartedAt))}`);
-	else if (step.currentTool) facts.push(stripGlyphSentinel(step.currentTool));
-	if (step.currentPath) facts.push(shortenPath(step.currentPath));
-	const activity = buildLiveStatusLine(step, snapshotNow);
-	if (activity && facts.length) return `${activity} · ${facts.join(" · ")}`;
-	if (activity) return activity;
-	return facts.join(" · ");
+	return formatActivitySummary(step, snapshotNow);
 }
 
 
@@ -2484,23 +2499,7 @@ function nestedTimestampPrefix(timestamp: string | undefined): string {
 }
 
 function nestedActivity(input: Pick<NestedRunSummary | NestedStepSummary, "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount">, state: NestedRunSummary["state"] | NestedStepSummary["status"], snapshotNow?: number): string {
-	const facts: string[] = [];
-	if (input.currentTool && input.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${stripGlyphSentinel(input.currentTool)} ${formatDuration(Math.max(0, snapshotNow - input.currentToolStartedAt))}`);
-	else if (input.currentTool) facts.push(stripGlyphSentinel(input.currentTool));
-	if (input.currentPath) facts.push(shortenPath(input.currentPath));
-	if (input.turnCount !== undefined) facts.push(formatTurnWords(input.turnCount));
-	if (input.toolCount !== undefined) facts.push(formatToolUseStat(input.toolCount));
-	const activity = buildLiveStatusLine(input, snapshotNow);
-	if (activity && facts.length) return `${activity} · ${facts.join(" · ")}`;
-	if (activity) return activity;
-	if (facts.length) return facts.join(" · ");
-	if (state === "running") return "thinking…";
-	if (state === "queued" || state === "pending") return "queued…";
-	if (state === "paused") return "Paused";
-	if (state === "stopped") return "Stopped";
-	if (state === "partial") return "Partial";
-	if (state === "failed") return "Failed";
-	return "Done";
+	return formatActivitySummary(input, snapshotNow, state, true);
 }
 
 function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme: Theme, width: number, expanded: boolean, snapshotNow?: number, lineBudget = expanded ? 12 : 1, frame?: number): string[] {
@@ -2522,7 +2521,7 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 			const modelThinking = formatModelThinking(step.model, step.thinking);
 			const activity = nestedActivity(step, state, snapshotNow ?? fallback);
 			const timestamp = "status" in step ? nestedStepTimestamp(step, fallback) : formatClockTime(nestedRunEventTime(step));
-			const error = step.error ? ` · ${stripGlyphSentinel(step.error)}` : "";
+			const error = step.error ? ` · ${oneLine(step.error)}` : "";
 			const name = "status" in step ? childDisplayName(step) : nestedRunName(step);
 			rows.push({
 				prefix,
@@ -2534,7 +2533,7 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 			if (steps.length > 0) {
 				const ownerModelThinking = formatModelThinking(child.model, child.thinking);
 				const ownerActivity = nestedActivity(child, child.state, snapshotNow ?? child.lastUpdate);
-				const ownerError = child.error ? ` · ${stripGlyphSentinel(child.error)}` : "";
+				const ownerError = child.error ? ` · ${oneLine(child.error)}` : "";
 				rows.push({
 					prefix: "↳ ",
 					text: `OWNER ${nestedStatusGlyph(child.state, theme, frame, childThinkingLevel(child))} ${nestedRunName(child)} · ${child.state}${ownerModelThinking ? ` · ${ownerModelThinking}` : ""}${ownerActivity ? ` · ${ownerActivity}` : ""}${ownerError}`,
@@ -2574,7 +2573,7 @@ function formatNestedWidgetLines(children: NestedRunSummary[] | undefined, theme
 				return;
 			}
 			const activity = nestedActivity(child, child.state, snapshotNow ?? child.lastUpdate);
-			const error = child.error ? ` · ${stripGlyphSentinel(child.error)}` : "";
+			const error = child.error ? ` · ${oneLine(child.error)}` : "";
 			const modelThinking = formatModelThinking(child.model, child.thinking);
 			lines.push(theme.fg("dim", `${prefix}↳ ${nestedTimestampPrefix(formatClockTime(nestedRunEventTime(child)))}${nestedStatusGlyph(child.state, theme, frame, childThinkingLevel(child))} ${nestedRunName(child)} · ${child.state}${modelThinking ? ` · ${modelThinking}` : ""} · ${activity}${error}`));
 			if (depth === maxDepth) {

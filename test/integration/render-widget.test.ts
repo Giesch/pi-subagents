@@ -1240,7 +1240,74 @@ describe("subagent async widget rendering", () => {
 			assert.match(component.render(180).join("\n"), /progress: Reading files · updated 3s ago/);
 		} finally {
 			Date.now = originalNow;
-			renderWidget(createUiContext().ctx as never, []);
+			resetWidgetLayout();
+		}
+	});
+
+	it("threads the widget render clock through multi-job parallel and chain details", () => {
+		resetWidgetLayout();
+		const originalNow = Date.now;
+		try {
+			withStdoutSize(80, 180, () => {
+				let renderClock = 12_400;
+				let renderNowCalls = 0;
+				Date.now = () => {
+					renderNowCalls++;
+					return renderNowCalls === 1 ? renderClock : renderClock + 40_000;
+				};
+				const ui = createUiContext();
+				(ui.ctx.ui as { getToolsExpanded?: () => boolean }).getToolsExpanded = () => true;
+				renderWidget(ui.ctx as never, [
+					{
+						asyncId: "multi-parallel-clock",
+						asyncDir: "/tmp/multi-parallel-clock",
+						status: "running",
+						mode: "parallel",
+						agents: ["worker-a"],
+						startedAt: 1_000,
+						updatedAt: 12_400,
+						activeParallelGroup: true,
+						runningSteps: 1,
+						stepsTotal: 1,
+						steps: [
+							{ index: 0, agent: "worker-a", status: "running", description: "Audit A", progressText: "Scanning A", progressUpdatedAt: 10_000 },
+						],
+					},
+					{
+						asyncId: "multi-chain-clock",
+						asyncDir: "/tmp/multi-chain-clock",
+						status: "running",
+						mode: "chain",
+						agents: ["scout", "reviewer"],
+						startedAt: 1_000,
+						updatedAt: 12_400,
+						chainStepCount: 2,
+						parallelGroups: [{ stepIndex: 1, start: 1, count: 1 }],
+						steps: [
+							{ index: 0, agent: "scout", status: "running", description: "Scout repo", progressText: "Reading tree", progressUpdatedAt: 10_000 },
+							{ index: 1, agent: "reviewer", status: "queued", description: "Review diff" },
+						],
+					},
+				]);
+				const component = (ui.widgets.at(-1) as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })(
+					{ requestRender: () => {} },
+					theme,
+				);
+				renderNowCalls = 0;
+				const firstText = component.render(180).join("\n");
+				assert.equal(renderNowCalls, 1, "multi-job widget render should read Date.now once and thread projection.now");
+				assert.match(firstText, /progress: Scanning A · updated 2s ago/);
+				assert.match(firstText, /progress: Reading tree · updated 2s ago/);
+
+				renderClock = 13_200;
+				renderNowCalls = 0;
+				const nextText = component.render(180).join("\n");
+				assert.equal(renderNowCalls, 1);
+				assert.match(nextText, /progress: Scanning A · updated 3s ago/);
+				assert.match(nextText, /progress: Reading tree · updated 3s ago/);
+			});
+		} finally {
+			Date.now = originalNow;
 			resetWidgetLayout();
 		}
 	});

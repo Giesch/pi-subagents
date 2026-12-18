@@ -1173,3 +1173,42 @@ test("changing volatile job fields at a fixed frame does not jump any running gl
 	const stepVolatile = firstGlyph(volatile.find((line) => line.includes("worker") && BRAILLE_FRAME.test(line)));
 	assert.equal(stepVolatile, stepBaseline);
 });
+
+test("nested step and child errors collapse newlines, ANSI escapes, and U+FFFC to single-line safe output", () => {
+	const job: AsyncJobState = {
+		asyncId: "nested-error-sanitize",
+		asyncDir: "/tmp/nested-error-sanitize",
+		status: "running",
+		mode: "single",
+		agents: ["coordinator"],
+		startedAt: 1_000,
+		updatedAt: 2_000,
+		nestedChildren: [{
+			id: "nested-owner",
+			parentRunId: "nested-error-sanitize",
+			depth: 1,
+			path: [{ runId: "nested-error-sanitize" }],
+			mode: "parallel",
+			state: "failed",
+			agent: "parallel-owner",
+			lastUpdate: 2_000,
+			error: `\x1b[31mowner\nfail\t${RUNNING_GLYPH_SENTINEL}here\x1b[0m`,
+			steps: [{
+				index: 0,
+				agent: "leaf-worker",
+				status: "failed",
+				error: `\x1b[33mstep\r\nboom\n${RUNNING_GLYPH_SENTINEL}detail\x1b[0m`,
+			}],
+		}],
+	};
+	for (const expanded of [false, true]) {
+		const lines = buildWidgetLines([job], theme, 240, expanded, 2);
+		for (const line of lines) {
+			assert.ok(!/[\r\n\x1b]/.test(line), `expanded=${expanded} line contained control/ANSI chars: ${JSON.stringify(line)}`);
+			assert.ok(!line.includes(RUNNING_GLYPH_SENTINEL), `expanded=${expanded} line contained U+FFFC: ${JSON.stringify(line)}`);
+		}
+		const text = lines.join("\n");
+		assert.match(text, /owner fail\s+here/);
+		if (!expanded) assert.match(text, /step boom\s+detail/);
+	}
+});
