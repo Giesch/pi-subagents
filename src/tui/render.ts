@@ -3220,9 +3220,7 @@ function fitAdaptiveWidgetLines(jobs: AsyncJobState[], buildLines: () => string[
 	return rendered.lines.slice(0, lockedRows);
 }
 
-const asyncWidgetUpdates = new WeakMap<ExtensionContext["ui"], (jobs: AsyncJobState[], sessionCwd: string) => void>();
 const inlineWorkflowCoverage = new WeakMap<ExtensionContext["ui"], ReadonlyMap<string, string>>();
-const asyncWidgetInvalidations = new WeakMap<ExtensionContext["ui"], () => void>();
 
 // Per-UI state shared with the async-job tracker to drive spinner repaints without rebuilding the widget.
 // Tracks self-requested repaints separately from external Pi renders so the tracker does not coalesce with itself.
@@ -3239,9 +3237,16 @@ interface AsyncWidgetBridge {
 	settleFullRedrawObservation: () => void;
 	pendingSelfAnimationRender: boolean;
 }
-const asyncWidgetBridges = new WeakMap<ExtensionContext["ui"], AsyncWidgetBridge>();
 /** Fallback 1 s repaint interval for clock-only updates or off-screen spinners that trigger full-screen redraws. */
 export const ASYNC_WIDGET_SLOW_REPAINT_INTERVAL_MS = 1000;
+
+interface MountedAsyncWidget {
+	update: (jobs: AsyncJobState[], sessionCwd: string) => void;
+	invalidateCoverage: () => void;
+	bridge: AsyncWidgetBridge;
+}
+
+const mountedAsyncWidgets = new WeakMap<ExtensionContext["ui"], MountedAsyncWidget>();
 
 const asyncWidgetWakeups = new WeakMap<ExtensionContext["ui"], () => void>();
 
@@ -3258,11 +3263,11 @@ function notifyAsyncWidgetAnimationWakeup(ui: ExtensionContext["ui"]): void {
 }
 
 export function hasAsyncWidgetAnimationBridge(ui: ExtensionContext["ui"]): boolean {
-	return asyncWidgetBridges.has(ui);
+	return mountedAsyncWidgets.has(ui);
 }
 
 export function requestAsyncWidgetAnimationRender(ui: ExtensionContext["ui"]): boolean {
-	const bridge = asyncWidgetBridges.get(ui);
+	const bridge = mountedAsyncWidgets.get(ui)?.bridge;
 	if (!bridge) return false;
 	bridge.pendingSelfAnimationRender = true;
 	bridge.requestAnimationRender();
@@ -3270,7 +3275,7 @@ export function requestAsyncWidgetAnimationRender(ui: ExtensionContext["ui"]): b
 }
 
 export function getAsyncWidgetRenderObservation(ui: ExtensionContext["ui"]): { lastExternalRenderAt: number | undefined; hasAnimatedGlyph: boolean | "unknown"; hasLiveClock: boolean; changeForcesFullRedraw: boolean } | undefined {
-	const bridge = asyncWidgetBridges.get(ui);
+	const bridge = mountedAsyncWidgets.get(ui)?.bridge;
 	if (!bridge) return undefined;
 	bridge.settleFullRedrawObservation();
 	return { lastExternalRenderAt: bridge.lastExternalRenderAt, hasAnimatedGlyph: bridge.hasAnimatedGlyph, hasLiveClock: bridge.hasLiveClock, changeForcesFullRedraw: bridge.changeForcesFullRedraw };
@@ -3316,9 +3321,11 @@ export function setInlineWorkflowCoverage(ui: ExtensionContext["ui"], coverage: 
 	if ((previous?.size ?? 0) === coverage.size && [...coverage].every(([id, key]) => previous?.get(id) === key)) return;
 	if (coverage.size) inlineWorkflowCoverage.set(ui, coverage);
 	else inlineWorkflowCoverage.delete(ui);
-	const bridge = asyncWidgetBridges.get(ui);
-	if (bridge) bridge.hasAnimatedGlyph = "unknown";
-	asyncWidgetInvalidations.get(ui)?.();
+	const mounted = mountedAsyncWidgets.get(ui);
+	if (mounted) {
+		mounted.bridge.hasAnimatedGlyph = "unknown";
+		mounted.invalidateCoverage();
+	}
 }
 
 /** Attach only to loaded workflow parents; orphan jobs remain top-level. */
@@ -3657,34 +3664,50 @@ function hasLiveWidgetClock(jobs: readonly AsyncJobState[]): boolean {
 	return false;
 }
 
+interface WidgetCoverageCache {
+	revision: number;
+	mapRef: ReadonlyMap<string, string> | undefined;
+	key: string;
+	covered: Set<string>;
+}
+
+interface WidgetTemplateCache {
+	revision: number;
+	width: number;
+	rows: number;
+	expanded: boolean;
+	collapsed: boolean;
+	coverageKey: string;
+	secondBucket: number;
+	lines: string[];
+	hasAnimatedGlyph: boolean;
+}
+
+interface WidgetFrameCache {
+	templateLines: string[];
+	glyphIndex: number;
+	lines: string[];
+}
+
+interface WidgetGlyphStepper {
+	index: number;
+	lastAdvanceAt: number | undefined;
+}
+
 function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"], initiallyCollapsed = false, layout: AsyncWidgetLayout, sessionCwd: string, fleetCommand: boolean): (tui: { requestRender(): void; readonly fullRedraws?: number }, theme: Theme) => Component {
 	return (tui, theme) => {
 		const container = new Container();
 		// Incremented on structural or coverage invalidation; gates coverage, round, clock, and template caches.
 		let jobsRevision = 0;
-		// Callers invoke update() after mutating jobs and setInlineWorkflowCoverage swaps the map on change.
-		let cachedCoverageRevision: number | undefined;
-		let cachedCoverageMapRef: ReadonlyMap<string, string> | undefined;
-		let cachedCoverageKey = "[]";
-		let cachedCoveredSet = new Set<string>();
-		let roundRevision: number | undefined;
-		let liveClockRevision: number | undefined;
+		let jobsSyncRevision: number | undefined;
 		let cachedLiveClock = false;
-		let templateRevision: number | undefined;
-		let templateWidth: number | undefined;
-		let templateRows: number | undefined;
-		let templateExpanded: boolean | undefined;
-		let templateCollapsed: boolean | undefined;
+		// Callers invoke update() after mutating jobs and setInlineWorkflowCoverage swaps the map on change.
+		let coverageCache: WidgetCoverageCache | undefined;
+		let templateCache: WidgetTemplateCache | undefined;
+		let frameCache: WidgetFrameCache | undefined;
 		// Match empty coverage ("[]") on first render so mounting does not reset the shared layout session.
-		let templateCoverageKey = "[]";
-		let templateSecondBucket: number | undefined;
-		let cachedTemplateLines: string[] | undefined;
-		let cachedHasAnimatedGlyph = false;
-		let cachedLines: string[] | undefined;
-		let materializedFrom: string[] | undefined;
-		let materializedGlyphIndex: number | undefined;
-		let glyphIndex = 0;
-		let lastGlyphAdvanceAt: number | undefined;
+		let lastCoverageKey = "[]";
+		const glyphStepper: WidgetGlyphStepper = { index: 0, lastAdvanceAt: undefined };
 		let collapsed = initiallyCollapsed;
 		let lastReturnedLines: string[] | undefined;
 		// Snapshot of `tui.fullRedraws` when `render()` returns changed lines; Pi increments `fullRedraws` after `render()` finishes.
@@ -3703,12 +3726,10 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 			},
 			pendingSelfAnimationRender: false,
 		};
-		asyncWidgetBridges.set(ui, bridge);
 		const markStructuralChange = (): void => {
 			jobsRevision++;
-			cachedLines = undefined;
-			cachedTemplateLines = undefined;
-			templateRevision = undefined;
+			templateCache = undefined;
+			frameCache = undefined;
 			// Structural changes can expose a previously hidden spinner; reset observation and wake the tracker.
 			bridge.hasAnimatedGlyph = "unknown";
 			notifyAsyncWidgetAnimationWakeup(ui);
@@ -3722,14 +3743,14 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 			markStructuralChange();
 			tui.requestRender();
 		};
-		asyncWidgetInvalidations.set(ui, invalidateCoverage);
 		const update = (nextJobs: AsyncJobState[], nextSessionCwd: string): void => {
 			jobs = nextJobs;
 			sessionCwd = nextSessionCwd;
 			markStructuralChange();
 			tui.requestRender();
 		};
-		asyncWidgetUpdates.set(ui, update);
+		const mounted: MountedAsyncWidget = { update, invalidateCoverage, bridge };
+		mountedAsyncWidgets.set(ui, mounted);
 		const component = Object.assign(container, {
 			// `Container.invalidate()` only forwards to children; clear cached lines here so Pi theme invalidations rebuild colors.
 			invalidate(): void {
@@ -3744,9 +3765,7 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 				return { handled: true };
 			},
 			dispose(): void {
-				if (asyncWidgetUpdates.get(ui) === update) asyncWidgetUpdates.delete(ui);
-				if (asyncWidgetInvalidations.get(ui) === invalidateCoverage) asyncWidgetInvalidations.delete(ui);
-				if (asyncWidgetBridges.get(ui) === bridge) asyncWidgetBridges.delete(ui);
+				if (mountedAsyncWidgets.get(ui) === mounted) mountedAsyncWidgets.delete(ui);
 			},
 		});
 		const computeCovered = (coverage: ReadonlyMap<string, string> | undefined): Set<string> => {
@@ -3774,64 +3793,66 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 		// and jump by elapsed frames after longer stalls or clock resets.
 		const advanceGlyph = (now: number): void => {
 			const wrap = (value: number): number => ((value % RUNNING_FRAMES.length) + RUNNING_FRAMES.length) % RUNNING_FRAMES.length;
-			if (lastGlyphAdvanceAt === undefined) {
-				glyphIndex = wrap(Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS));
-				lastGlyphAdvanceAt = now;
+			if (glyphStepper.lastAdvanceAt === undefined) {
+				glyphStepper.index = wrap(Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS));
+				glyphStepper.lastAdvanceAt = now;
 				return;
 			}
-			const elapsed = now - lastGlyphAdvanceAt;
+			const elapsed = now - glyphStepper.lastAdvanceAt;
 			if (elapsed < 0) {
-				glyphIndex = wrap(Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS));
-				lastGlyphAdvanceAt = now;
+				glyphStepper.index = wrap(Math.floor(now / WIDGET_ANIMATION_INTERVAL_MS));
+				glyphStepper.lastAdvanceAt = now;
 			} else if (elapsed < 64) {
 				// Hold current frame across sub-frame repaints.
 			} else if (elapsed < WIDGET_ANIMATION_INTERVAL_MS * 2) {
-				glyphIndex = wrap(glyphIndex + 1);
-				lastGlyphAdvanceAt = now;
+				glyphStepper.index = wrap(glyphStepper.index + 1);
+				glyphStepper.lastAdvanceAt = now;
 			} else {
-				glyphIndex = wrap(glyphIndex + Math.floor(elapsed / WIDGET_ANIMATION_INTERVAL_MS));
-				lastGlyphAdvanceAt = now;
+				glyphStepper.index = wrap(glyphStepper.index + Math.floor(elapsed / WIDGET_ANIMATION_INTERVAL_MS));
+				glyphStepper.lastAdvanceAt = now;
 			}
 		};
 		container.render = (renderWidth: number): string[] => {
 			const now = Date.now();
 			bridge.settleFullRedrawObservation();
-			// Round state changes only when job statuses change.
-			if (roundRevision !== jobsRevision) {
+			// Round state and live clock activity change only when job statuses change.
+			if (jobsSyncRevision !== jobsRevision) {
 				trackSubagentsRound(ui, jobs, now);
-				roundRevision = jobsRevision;
+				cachedLiveClock = hasLiveWidgetClock(jobs);
+				jobsSyncRevision = jobsRevision;
 			}
 			const expanded = ui.getToolsExpanded?.() ?? false;
 
 			const coverageMapRef = inlineWorkflowCoverage.get(ui);
-			if (cachedCoverageRevision !== jobsRevision || cachedCoverageMapRef !== coverageMapRef) {
-				cachedCoveredSet = computeCovered(coverageMapRef);
-				cachedCoverageKey = JSON.stringify([...cachedCoveredSet]);
-				cachedCoverageRevision = jobsRevision;
-				cachedCoverageMapRef = coverageMapRef;
+			if (coverageCache === undefined || coverageCache.revision !== jobsRevision || coverageCache.mapRef !== coverageMapRef) {
+				const covered = computeCovered(coverageMapRef);
+				coverageCache = {
+					revision: jobsRevision,
+					mapRef: coverageMapRef,
+					key: JSON.stringify([...covered]),
+					covered,
+				};
 			}
-			const covered = cachedCoveredSet;
-			const coverageKey = cachedCoverageKey;
-
-			if (liveClockRevision !== jobsRevision) {
-				cachedLiveClock = hasLiveWidgetClock(jobs);
-				liveClockRevision = jobsRevision;
-			}
+			const { covered, key: coverageKey } = coverageCache;
 			const secondBucket = cachedLiveClock ? Math.floor(now / 1000) : -1;
 
 			// Rebuild the layout template only when jobs, dimensions, modes, coverage, or the live second change.
 			// `fitAdaptiveWidgetLines` budgets rows from `currentTerminalRows()`, so height-only resizes invalidate too.
 			const terminalRows = currentTerminalRows();
-			const templateValid = cachedTemplateLines !== undefined
-				&& templateRevision === jobsRevision
-				&& templateWidth === renderWidth
-				&& templateRows === terminalRows
-				&& templateExpanded === expanded
-				&& templateCollapsed === collapsed
-				&& templateCoverageKey === coverageKey
-				&& templateSecondBucket === secondBucket;
-			if (!templateValid) {
-				if (templateCoverageKey !== coverageKey) resetWidgetLayoutSession();
+			if (
+				templateCache === undefined
+				|| templateCache.revision !== jobsRevision
+				|| templateCache.width !== renderWidth
+				|| templateCache.rows !== terminalRows
+				|| templateCache.expanded !== expanded
+				|| templateCache.collapsed !== collapsed
+				|| templateCache.coverageKey !== coverageKey
+				|| templateCache.secondBucket !== secondBucket
+			) {
+				if (lastCoverageKey !== coverageKey) {
+					resetWidgetLayoutSession();
+					lastCoverageKey = coverageKey;
+				}
 				const width = Math.max(0, renderWidth - 2);
 				const { roots, projectionFor } = widgetJobTree(jobs, now, workflowChildOwners(jobs), sessionCwd);
 				for (const job of roots) projectionFor(job).inlineFleetCovered = covered.has(job.asyncId);
@@ -3853,47 +3874,69 @@ function buildWidgetComponent(jobs: AsyncJobState[], ui: ExtensionContext["ui"],
 				} finally {
 					activeTemplateGlyph = undefined;
 				}
-				cachedTemplateLines = built;
-				cachedHasAnimatedGlyph = built.some((line) => line.includes(RUNNING_GLYPH_SENTINEL));
-				templateRevision = jobsRevision;
-				templateWidth = renderWidth;
-				templateRows = terminalRows;
-				templateExpanded = expanded;
-				templateCollapsed = collapsed;
-				templateCoverageKey = coverageKey;
-				templateSecondBucket = secondBucket;
-				cachedLines = undefined;
+				templateCache = {
+					revision: jobsRevision,
+					width: renderWidth,
+					rows: terminalRows,
+					expanded,
+					collapsed,
+					coverageKey,
+					secondBucket,
+					lines: built,
+					hasAnimatedGlyph: built.some((line) => line.includes(RUNNING_GLYPH_SENTINEL)),
+				};
+				frameCache = undefined;
 			}
 
-			if (!cachedHasAnimatedGlyph) {
-				cachedLines = cachedTemplateLines;
+			let lines: string[];
+			if (!templateCache.hasAnimatedGlyph) {
+				lines = templateCache.lines;
 			} else {
-				// Throttle spinner steps to 1 s while changed frames force full-screen redraws so external renders reuse `cachedLines`;
+				// Throttle spinner steps to 1 s while changed frames force full-screen redraws so external renders reuse `frameCache.lines`;
 				// half a frame of slack prevents minor timer jitter from skipping a 1 s step.
-				if (!bridge.changeForcesFullRedraw || lastGlyphAdvanceAt === undefined || now < lastGlyphAdvanceAt || now - lastGlyphAdvanceAt >= ASYNC_WIDGET_SLOW_REPAINT_INTERVAL_MS - WIDGET_ANIMATION_INTERVAL_MS / 2) advanceGlyph(now);
-				if (cachedLines === undefined || materializedFrom !== cachedTemplateLines || materializedGlyphIndex !== glyphIndex) {
-					const glyph = RUNNING_FRAMES[glyphIndex]!;
-					cachedLines = cachedTemplateLines!.map((line) =>
+				if (
+					!bridge.changeForcesFullRedraw
+					|| glyphStepper.lastAdvanceAt === undefined
+					|| now < glyphStepper.lastAdvanceAt
+					|| now - glyphStepper.lastAdvanceAt >= ASYNC_WIDGET_SLOW_REPAINT_INTERVAL_MS - WIDGET_ANIMATION_INTERVAL_MS / 2
+				) advanceGlyph(now);
+				if (
+					frameCache === undefined
+					|| frameCache.templateLines !== templateCache.lines
+					|| frameCache.glyphIndex !== glyphStepper.index
+				) {
+					const glyph = RUNNING_FRAMES[glyphStepper.index]!;
+					const materialized = templateCache.lines.map((line) =>
 						line.includes(RUNNING_GLYPH_SENTINEL) ? line.replaceAll(RUNNING_GLYPH_SENTINEL, glyph) : line,
 					);
-					materializedFrom = cachedTemplateLines;
-					materializedGlyphIndex = glyphIndex;
+					if (frameCache === undefined) {
+						frameCache = {
+							templateLines: templateCache.lines,
+							glyphIndex: glyphStepper.index,
+							lines: materialized,
+						};
+					} else {
+						frameCache.templateLines = templateCache.lines;
+						frameCache.glyphIndex = glyphStepper.index;
+						frameCache.lines = materialized;
+					}
 				}
+				lines = frameCache.lines;
 			}
 
 			// Only external Pi renders update lastExternalRenderAt; self-triggered animation repaints do not.
 			const wasSelfRender = bridge.pendingSelfAnimationRender;
 			bridge.pendingSelfAnimationRender = false;
 			if (!wasSelfRender) bridge.lastExternalRenderAt = now;
-			const becameAnimated = cachedHasAnimatedGlyph && bridge.hasAnimatedGlyph === false;
-			bridge.hasAnimatedGlyph = cachedHasAnimatedGlyph;
+			const becameAnimated = templateCache.hasAnimatedGlyph && bridge.hasAnimatedGlyph === false;
+			bridge.hasAnimatedGlyph = templateCache.hasAnimatedGlyph;
 			bridge.hasLiveClock = cachedLiveClock;
-			if (cachedLines !== lastReturnedLines) {
+			if (lines !== lastReturnedLines) {
 				changedPaintFullRedraws = tui?.fullRedraws;
-				lastReturnedLines = cachedLines;
+				lastReturnedLines = lines;
 			}
 			if (becameAnimated) notifyAsyncWidgetAnimationWakeup(ui);
-			return cachedLines!;
+			return lines;
 		};
 		return component;
 	};
@@ -4040,9 +4083,7 @@ export function renderWidget(ctx: ExtensionContext, jobs: AsyncJobState[], initi
 	trackSubagentsRound(ctx.ui, jobs, Date.now());
 	if (jobs.length === 0) {
 		resetWidgetLayoutSession();
-		asyncWidgetUpdates.delete(ctx.ui);
-		asyncWidgetInvalidations.delete(ctx.ui);
-		asyncWidgetBridges.delete(ctx.ui);
+		mountedAsyncWidgets.delete(ctx.ui);
 		if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
 		return;
 	}
@@ -4053,8 +4094,8 @@ export function renderWidget(ctx: ExtensionContext, jobs: AsyncJobState[], initi
 	}
 	// Pi replaces a widget by deleting and reinserting its key. Update the mounted
 	// component instead so progress cannot move it past other extensions' widgets.
-	const update = asyncWidgetUpdates.get(ctx.ui);
-	if (update) update(jobs, ctx.cwd);
+	const mounted = mountedAsyncWidgets.get(ctx.ui);
+	if (mounted) mounted.update(jobs, ctx.cwd);
 	else ctx.ui.setWidget(WIDGET_KEY, buildWidgetComponent(jobs, ctx.ui, initiallyCollapsed, layout, ctx.cwd, fleetCommand));
 }
 
