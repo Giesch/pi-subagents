@@ -22,7 +22,7 @@ import {
 import { isStatusAccessError, readStatus, resolveWatchPath } from "../../shared/utils.ts";
 import { normalizeParallelGroups } from "./parallel-groups.ts";
 import { reconcileAsyncRun, reconcileNestedAsyncDescendants } from "./stale-run-reconciler.ts";
-import { findNestedRouteForRootId, hasLiveNestedDescendants, retainNestedLookupRoute, updateAsyncJobNestedProjection } from "../shared/nested-events.ts";
+import { findNestedRouteForRootId, hasLiveAsyncJobWork, hasLiveNestedDescendants, retainNestedLookupRoute, updateAsyncJobNestedProjection } from "../shared/nested-events.ts";
 import { listAsyncRuns, summarizeAsyncStatus, type AsyncRunSummary } from "./async-status.ts";
 import type { RawDrainStatusObserver } from "../shared/readonly-drain-observation.ts";
 import { EXTERNAL_JOB_BRIDGE_REQUEST_DIR, externalJobBridgeEligibility, serviceExternalJobBridgeRequests } from "../shared/external-job-bridge.ts";
@@ -200,14 +200,10 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		}
 		(ctx.ui as { requestRender?: () => void }).requestRender?.call(ctx.ui);
 	};
-	// Keep in sync with `hasLiveWidgetClock` in render.ts: steps and nested runs can animate under a non-running parent.
 	const hasAnimatableWork = (): boolean => {
 		if (runningJobIds.size > 0) return true;
 		for (const job of state.asyncJobs.values()) {
-			if (job.status === "running") return true;
-			if (job.steps?.some((step) => step.status === "running")) return true;
-			if (hasLiveNestedDescendants(job.nestedChildren)) return true;
-			if (job.steps?.some((step) => hasLiveNestedDescendants(step.children))) return true;
+			if (hasLiveAsyncJobWork(job)) return true;
 		}
 		return false;
 	};

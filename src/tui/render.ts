@@ -31,7 +31,7 @@ import { formatTokenStat, formatToolUseStat, formatTurnWords, runFactParts } fro
 import { getDisplayItems, getSingleResultOutput, PROMPT_REDACTED } from "../shared/utils.ts";
 import { flatToLogicalStepIndex } from "../runs/background/parallel-groups.ts";
 import { formatNestedAggregate } from "../runs/shared/nested-render.ts";
-import { hasLiveNestedDescendants } from "../runs/shared/nested-events.ts";
+import { hasLiveAsyncJobWork } from "../runs/shared/nested-events.ts";
 import { aggregateStepStatus, formatActivityAge, formatActivityLabel, formatAgentRunningLabel, formatParallelOutcome } from "../shared/status-format.ts";
 import { contextModeBadge, contextModePrefix } from "../runs/shared/context-mode.ts";
 import { shouldSuppressSingleStep, stripRepeatedAgentPrefix, withDuplicateLabelDiscriminators } from "./render-helpers.ts";
@@ -3652,10 +3652,7 @@ function materializedWidgetChildLines(job: AsyncJobState, theme: Theme, width: n
 // when idle, the cached template stays valid across second boundaries.
 function hasLiveWidgetClock(jobs: readonly AsyncJobState[]): boolean {
 	for (const job of jobs) {
-		if (job.status === "running") return true;
-		if (job.steps?.some((step) => step.status === "running")) return true;
-		if (hasLiveNestedDescendants(job.nestedChildren)) return true;
-		if (job.steps?.some((step) => hasLiveNestedDescendants(step.children))) return true;
+		if (hasLiveAsyncJobWork(job)) return true;
 	}
 	return false;
 }
